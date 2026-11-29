@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { resolveAircraftCountry, decodeCallsign } from '../public/aviation-meta.js';
 
 const OPENSKY_STATES_URL = 'https://opensky-network.org/api/states/all';
@@ -5,6 +7,8 @@ const OPENSKY_OAUTH_URL = 'https://auth.opensky-network.org/auth/realms/opensky-
 const ADSBFI_BASE_URL = 'https://opendata.adsb.fi/api/v3';
 const ADSBLOL_BASE_URL = 'https://api.adsb.lol/v2';
 const FLYITALY_GLOBAL_URL = 'https://api.flyitalyadsb.com/v2/lat/0/lon/0/dist/20040';
+const UPSTASH_WARMSTART_KEY = 'aeroglobe:live_warmstart:v1';
+const MAX_WARMSTART_FLIGHTS = 3000;
 
 const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/knoxxr/flight-tracker-3d)';
 
@@ -380,7 +384,25 @@ export class LiveAdsbClient {
     this.lastAdsbLolCallMs = 0;
     this.adsbFiBackoffUntilMs = 0;
     this.adsbLolBackoffUntilMs = 0;
-    this.upstreamCallCounts = { opensky: 0, flyitaly: 0, adsbfi: 0, adsblol: 0 };
+    this.upstreamCallCounts = { opensky: 0, flyitaly: 0, adsbfi: 0, adsblol: 0, singleIcao: 0, special: 0 };
+
+    // Selected-aircraft high-frequency live tracker (4s per-ICAO cache + in-flight dedup)
+    this.singleAircraftCache = new Map(); // icao24 -> { at, flight }
+    this.singleAircraftInFlight = new Map(); // icao24 -> Promise
+
+    // Global special feeds (adsb.lol /v2/mil & /v2/sqk/7700,7600,7500)
+    this.specialFeedTimer = null;
+    this.specialFeedBusy = false;
+    this.specialFeedCycle = 0;
+    this.specialFeeds = { milCount: 0, emergencyCount: 0, lastAt: null };
+
+    // 1-second cold-boot warm-start persistence (Upstash Redis 5-min TTL + optional local file)
+    this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
+    this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
+    this.warmStartFile = options.warmStartFile ?? process.env.LIVE_WARMSTART_FILE ?? null;
+    this.warmPersistTimer = null;
+    this.warmRestoredCount = 0;
+    this.lastWarmPersistAt = null;
 
     this.diagnostics = {
       opensky: { status: 'idle', count: 0, error: null, at: null },
@@ -391,11 +413,29 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Pre-warm the 96-cell global grid immediately on server startup so visitors see global traffic right away.
+   * Restore recent warm-start live snapshot and start global 103-cell + special military/emergency feeds.
    */
   startWarmup() {
     this.lastClientActivityMs = Date.now();
+    this.loadWarmStartState().catch(() => {});
     this._ensureHubHarvesterRunning();
+    this._ensureSpecialFeedRunning();
+    this._ensureWarmPersistRunning();
+  }
+
+  stop() {
+    if (this.harvesterTimer) {
+      clearInterval(this.harvesterTimer);
+      this.harvesterTimer = null;
+    }
+    if (this.specialFeedTimer) {
+      clearInterval(this.specialFeedTimer);
+      this.specialFeedTimer = null;
+    }
+    if (this.warmPersistTimer) {
+      clearInterval(this.warmPersistTimer);
+      this.warmPersistTimer = null;
+    }
   }
 
   async getAuthHeaders() {
@@ -906,6 +946,314 @@ export class LiveAdsbClient {
     };
   }
 
+  /**
+   * Export freshest live flights + active coverage hubs for 1-second cold-boot recovery.
+   */
+  exportLiveState(nowMs = Date.now()) {
+    const flights = [];
+    for (const [icao24, entry] of this.hubFlights.entries()) {
+      if (nowMs - entry.fetchedAt > 300_000) continue;
+      flights.push({ icao24, fetchedAt: entry.fetchedAt, flight: entry.flight });
+    }
+    if (flights.length > MAX_WARMSTART_FLIGHTS) {
+      flights.sort((a, b) => b.fetchedAt - a.fetchedAt);
+      flights.length = MAX_WARMSTART_FLIGHTS;
+    }
+    const hubs = [];
+    for (const [id, entry] of this.activeHubCoverage.entries()) {
+      if (nowMs - entry.updatedAt <= 20 * 60_000) {
+        hubs.push({ id, ...entry });
+      }
+    }
+    return {
+      version: 1,
+      savedAt: nowMs,
+      scannedCells: Array.from(this.scannedCells),
+      activeHubs: hubs,
+      flights
+    };
+  }
+
+  /**
+   * Restore recent live flights & active terrestrial coverage hubs immediately on boot.
+   */
+  importLiveState(data, nowMs = Date.now()) {
+    if (!data || !Array.isArray(data.flights)) return 0;
+    let restored = 0;
+    for (const item of data.flights) {
+      if (!item?.icao24 || !item?.flight || typeof item.fetchedAt !== 'number') continue;
+      const ageMs = nowMs - item.fetchedAt;
+      if (ageMs < 0 || ageMs > 320_000) continue;
+      if (!this.hubFlights.has(item.icao24)) {
+        this.hubFlights.set(item.icao24, { flight: item.flight, fetchedAt: item.fetchedAt });
+        restored++;
+      }
+    }
+    if (Array.isArray(data.activeHubs)) {
+      for (const h of data.activeHubs) {
+        if (h?.id && typeof h.lat === 'number' && typeof h.lon === 'number' && !this.activeHubCoverage.has(h.id)) {
+          this.activeHubCoverage.set(h.id, {
+            lat: h.lat,
+            lon: h.lon,
+            count: h.count || 3,
+            updatedAt: typeof h.updatedAt === 'number' ? h.updatedAt : nowMs
+          });
+        }
+      }
+    }
+    if (Array.isArray(data.scannedCells) && restored > 0) {
+      for (const id of data.scannedCells) {
+        if (typeof id === 'string') this.scannedCells.add(id);
+      }
+    }
+    this.warmRestoredCount = restored;
+    return restored;
+  }
+
+  async loadWarmStartState() {
+    if (this.upstashUrl && this.upstashToken) {
+      try {
+        const res = await fetch(`${this.upstashUrl.replace(/\/$/, '')}/get/${encodeURIComponent(UPSTASH_WARMSTART_KEY)}`, {
+          headers: { Authorization: `Bearer ${this.upstashToken}` },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (res.ok) {
+          const json = await res.json();
+          if (typeof json?.result === 'string' && json.result.length > 2) {
+            const n = this.importLiveState(JSON.parse(json.result));
+            if (n > 0) return n;
+          }
+        }
+      } catch {
+        // Fallback to local warm-start file
+      }
+    }
+    if (this.warmStartFile) {
+      try {
+        if (fs.existsSync(this.warmStartFile)) {
+          const raw = fs.readFileSync(this.warmStartFile, 'utf8');
+          return this.importLiveState(JSON.parse(raw));
+        }
+      } catch {
+        // Ignore corrupt/missing file
+      }
+    }
+    return 0;
+  }
+
+  async saveWarmStartState() {
+    const payload = this.exportLiveState();
+    if (payload.flights.length === 0) return false;
+    const serialized = JSON.stringify(payload);
+    let saved = false;
+
+    if (this.warmStartFile) {
+      try {
+        const dir = path.dirname(this.warmStartFile);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        const tmp = `${this.warmStartFile}.tmp`;
+        fs.writeFileSync(tmp, serialized, 'utf8');
+        fs.renameSync(tmp, this.warmStartFile);
+        saved = true;
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (this.upstashUrl && this.upstashToken) {
+      try {
+        const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.upstashToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(['SET', UPSTASH_WARMSTART_KEY, serialized, 'EX', 300]),
+          signal: AbortSignal.timeout(5000)
+        });
+        if (res.ok) saved = true;
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (saved) this.lastWarmPersistAt = new Date().toISOString();
+    return saved;
+  }
+
+  _ensureWarmPersistRunning() {
+    if (this.warmPersistTimer) return;
+    if (!this.warmStartFile && !(this.upstashUrl && this.upstashToken)) return;
+    this.warmPersistTimer = setInterval(() => {
+      this.saveWarmStartState().catch(() => {});
+    }, 90_000);
+    if (typeof this.warmPersistTimer.unref === 'function') {
+      this.warmPersistTimer.unref();
+    }
+  }
+
+  /**
+   * Dedicated 4-second high-frequency live tracking for a single selected/followed aircraft via adsb.lol /v2/icao/{hex}.
+   * Globally cached (4s TTL) and deduplicated so concurrent viewers of the same plane share 1 upstream call.
+   */
+  async fetchSingleAircraftLive(icao24) {
+    const hex = String(icao24 || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{4,8}$/.test(hex)) {
+      return { ok: false, error: 'Invalid ICAO24 hex', flight: null };
+    }
+    const now = Date.now();
+    const cached = this.singleAircraftCache.get(hex);
+    if (cached && now - cached.at < 4000) {
+      return { ok: Boolean(cached.flight), cached: true, flight: cached.flight };
+    }
+    if (now < this.adsbLolBackoffUntilMs) {
+      return { ok: false, skipped: true, error: 'adsb.lol backoff active', flight: null };
+    }
+    if (this.singleAircraftInFlight.has(hex)) {
+      return this.singleAircraftInFlight.get(hex);
+    }
+
+    const work = (async () => {
+      this.upstreamCallCounts.singleIcao++;
+      try {
+        const res = await fetch(`${ADSBLOL_BASE_URL}/icao/${encodeURIComponent(hex)}`, {
+          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+          signal: AbortSignal.timeout(5500)
+        });
+        if (!res.ok) {
+          if (res.status === 429 || res.status === 403) {
+            this.adsbLolBackoffUntilMs = Date.now() + 60_000;
+          }
+          return { ok: false, error: `adsb.lol ICAO HTTP ${res.status}`, flight: null };
+        }
+        const data = await res.json();
+        const list = Array.isArray(data?.ac) ? data.ac : (Array.isArray(data?.aircraft) ? data.aircraft : []);
+        const nowSec = Math.floor(Date.now() / 1000);
+        let parsed = null;
+        for (const ac of list) {
+          const f = parseAdsbFiAircraft(ac, nowSec, 'adsblol');
+          if (f) {
+            parsed = f;
+            break;
+          }
+        }
+        this.singleAircraftCache.set(hex, { at: Date.now(), flight: parsed });
+        if (this.singleAircraftCache.size > 400) {
+          const oldest = this.singleAircraftCache.keys().next().value;
+          if (oldest) this.singleAircraftCache.delete(oldest);
+        }
+        if (parsed && !parsed.onGround) {
+          this._mergeIntoHubCache([parsed]);
+        }
+        return { ok: Boolean(parsed), cached: false, flight: parsed };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'single ICAO fetch error', flight: null };
+      }
+    })().finally(() => {
+      this.singleAircraftInFlight.delete(hex);
+    });
+
+    this.singleAircraftInFlight.set(hex, work);
+    return work;
+  }
+
+  /**
+   * Fetch global military (/v2/mil) and emergency squawk (/v2/sqk/7700|7600|7500) aircraft worldwide
+   * in 2 lightweight calls every 65s so military & emergency flights outside the 103 hubs are never missed.
+   */
+  async fetchGlobalSpecialFeeds() {
+    if (Date.now() < this.adsbLolBackoffUntilMs) return { ok: false, skipped: true };
+    const sqkList = ['7700', '7600', '7500'];
+    const sqk = sqkList[this.specialFeedCycle % sqkList.length];
+    this.specialFeedCycle++;
+
+    const merged = [];
+    let milCount = 0;
+    let emergencyCount = 0;
+
+    try {
+      this.upstreamCallCounts.special++;
+      const milRes = await fetch(`${ADSBLOL_BASE_URL}/mil`, {
+        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(6500)
+      });
+      if (milRes.ok) {
+        const data = await milRes.json();
+        const list = Array.isArray(data?.ac) ? data.ac : [];
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const ac of list) {
+          const f = parseAdsbFiAircraft(ac, nowSec, 'adsblol');
+          if (f && !f.onGround) {
+            f.isMilitary = true;
+            merged.push(f);
+            milCount++;
+          }
+        }
+      } else if (milRes.status === 429 || milRes.status === 403) {
+        this.adsbLolBackoffUntilMs = Date.now() + 60_000;
+        return { ok: false, error: `adsb.lol mil HTTP ${milRes.status}` };
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    // Also poll emergency squawk (always check 7700 on even cycles, 7600/7500 on odd cycles)
+    const sqkToCheck = this.specialFeedCycle % 2 === 1 ? '7700' : sqk;
+    try {
+      this.upstreamCallCounts.special++;
+      const emRes = await fetch(`${ADSBLOL_BASE_URL}/sqk/${sqkToCheck}`, {
+        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(5500)
+      });
+      if (emRes.ok) {
+        const data = await emRes.json();
+        const list = Array.isArray(data?.ac) ? data.ac : [];
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const ac of list) {
+          const f = parseAdsbFiAircraft(ac, nowSec, 'adsblol');
+          if (f && !f.onGround) {
+            merged.push(f);
+            emergencyCount++;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    if (merged.length > 0) {
+      this._mergeIntoHubCache(merged);
+    }
+    this.specialFeeds = {
+      milCount,
+      emergencyCount,
+      lastAt: new Date().toISOString()
+    };
+    return { ok: true, milCount, emergencyCount };
+  }
+
+  _ensureSpecialFeedRunning() {
+    if (this.specialFeedTimer) return;
+    // Initial gentle sweep 6s after boot so military & 7700 emergency traffic show up immediately
+    const initial = setTimeout(() => {
+      this.fetchGlobalSpecialFeeds().catch(() => {});
+    }, 6000);
+    if (typeof initial.unref === 'function') initial.unref();
+
+    this.specialFeedTimer = setInterval(async () => {
+      if (this.specialFeedBusy) return;
+      this.specialFeedBusy = true;
+      try {
+        await this.fetchGlobalSpecialFeeds();
+      } finally {
+        this.specialFeedBusy = false;
+      }
+    }, 65_000);
+    if (typeof this.specialFeedTimer.unref === 'function') {
+      this.specialFeedTimer.unref();
+    }
+  }
+
   sampleEvenly(list, limit) {
     if (list.length <= limit) return list;
     const step = list.length / limit;
@@ -924,9 +1272,15 @@ export class LiveAdsbClient {
       lastError: this.lastOpenSkyError,
       cachedOpenSkyCount: this.cachedOpenSky.length,
       hubAggregatedCount: this.hubFlights.size,
+      activeCoverageHubsCount: this.activeHubCoverage.size,
       scanProgress: {
         completed: this.scannedCells.size,
         total: GLOBAL_LIVE_HUBS.length
+      },
+      specialFeeds: { ...this.specialFeeds },
+      warmStart: {
+        restoredOnBoot: this.warmRestoredCount,
+        lastPersistAt: this.lastWarmPersistAt
       },
       upstreamCallCounts: { ...this.upstreamCallCounts },
       backoffActive: {

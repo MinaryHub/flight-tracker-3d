@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {
   parseOpenSkyStateVector,
   parseAdsbFiAircraft,
-  deadReckonFlight
+  deadReckonFlight,
+  LiveAdsbClient
 } from '../src/opensky.js';
 import { parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
 import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../src/oceanic-estimator.js';
@@ -733,5 +734,84 @@ test('i18n defaults to English, toggles cleanly between EN and KO, and keeps 100
   const icon = classifyAircraftIcon({ aircraftType: 'B77W', callsign: 'KAL081' });
   assert.ok(icon.labelEn && icon.labelKo);
 });
+
+test('LiveAdsbClient exports and restores warm-start live flights and active coverage hubs cleanly on cold boot', () => {
+  const t0 = 1_700_000_000_000;
+  const clientA = new LiveAdsbClient();
+  clientA.hubFlights.set('71be20', {
+    fetchedAt: t0 - 20_000,
+    flight: { icao24: '71be20', callsign: 'KAL081', lat: 37.46, lon: 126.44, altitudeFt: 35000, speedKts: 480, heading: 55 }
+  });
+  clientA.hubFlights.set('stale01', {
+    fetchedAt: t0 - 400_000, // > 300s old -> must NOT be exported
+    flight: { icao24: 'stale01', callsign: 'OLD01', lat: 35.0, lon: 129.0, altitudeFt: 30000, speedKts: 420, heading: 90 }
+  });
+  clientA.activeHubCoverage.set('KR-N', { lat: 37.5, lon: 126.9, count: 45, updatedAt: t0 - 10_000 });
+  clientA.scannedCells.add('KR-N');
+
+  const exported = clientA.exportLiveState(t0);
+  assert.equal(exported.flights.length, 1);
+  assert.equal(exported.activeHubs.length, 1);
+
+  const clientB = new LiveAdsbClient();
+  const restored = clientB.importLiveState(exported, t0 + 30_000);
+  assert.equal(restored, 1);
+  assert.equal(clientB.hubFlights.has('71be20'), true);
+  assert.equal(clientB.hubFlights.has('stale01'), false);
+  assert.equal(clientB.activeHubCoverage.has('KR-N'), true);
+  assert.equal(clientB.scannedCells.has('KR-N'), true);
+});
+
+test('HTTP GET /api/flights/:icao24?live=1 uses high-frequency single-aircraft tracker and records track points', async () => {
+  let singleCalls = 0;
+  const mockAdsbClient = {
+    async fetchLiveFlights() {
+      return { ok: true, source: 'opensky', updatedAt: Date.now(), totalRaw: 0, flights: [] };
+    },
+    async fetchSingleAircraftLive(icao24) {
+      singleCalls++;
+      return {
+        ok: true,
+        cached: false,
+        flight: {
+          icao24,
+          callsign: 'KAL081',
+          lat: 37.5 + singleCalls * 0.02,
+          lon: 126.5 + singleCalls * 0.02,
+          altitudeFt: 35000,
+          speedKts: 485,
+          heading: 52,
+          onGround: false,
+          source: 'adsblol'
+        }
+      };
+    },
+    getStatus() {
+      return { activeSource: 'adsb-global' };
+    }
+  };
+  const server = createAppServer({ adsbClient: mockAdsbClient });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const r1 = await fetch(`${baseUrl}/api/flights/71be20?live=1`);
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.ok, true);
+    assert.equal(j1.highFreq, true);
+    assert.equal(j1.flight.callsign, 'KAL081');
+    assert.equal(j1.track.length, 1);
+
+    const r2 = await fetch(`${baseUrl}/api/flights/71be20?live=1`);
+    const j2 = await r2.json();
+    assert.equal(j2.track.length, 2);
+    assert.equal(singleCalls, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 
 

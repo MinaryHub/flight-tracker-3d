@@ -19,4 +19,4 @@ jobs:
             exit 0
           fi
           BASE="${RENDER_APP_URL%/}"
-          curl -fsS --max-time 25 "${BASE}/api/health" && echo ""
+          curl -fsS --retry 3 --retry-delay 10 --retry-all-errors --max-time 60 "${BASE}/api/health" && echo ""

@@ -447,12 +447,31 @@ export function createAppServer(options = {}) {
       if (pathname.startsWith('/api/flights/')) {
         const icao24 = decodeURIComponent(pathname.slice('/api/flights/'.length)).toLowerCase();
         const provider = reqUrl.searchParams.get('provider') || 'opensky';
+        const wantLive = reqUrl.searchParams.get('live') === '1' || reqUrl.searchParams.get('live') === 'true';
+
+        if (wantLive && typeof adsbClient.fetchSingleAircraftLive === 'function') {
+          const liveRes = await adsbClient.fetchSingleAircraftLive(icao24);
+          if (liveRes?.ok && liveRes.flight) {
+            recordTracks([liveRes.flight]);
+            oceanicEstimator.observeLiveFlights([liveRes.flight]);
+            return sendJson(req, res, 200, {
+              ok: true,
+              highFreq: true,
+              cached: Boolean(liveRes.cached),
+              flight: liveRes.flight,
+              track: trackHistory.get(icao24) || []
+            }, { 'Cache-Control': 'public, max-age=2' });
+          }
+        }
+
         const payload = await resolveLiveFlights({ provider, includeEstimated: true });
         const flight = payload.flights.find((f) => f.icao24 === icao24);
         if (!flight) {
           return sendJson(req, res, 404, { error: 'Flight not found', icao24 });
         }
         return sendJson(req, res, 200, {
+          ok: true,
+          highFreq: false,
           flight,
           track: trackHistory.get(icao24) || []
         });
@@ -583,7 +602,8 @@ export function createAppServer(options = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const PORT = Number(process.env.PORT || 3000);
   const HOST = process.env.HOST || '0.0.0.0';
-  const adsbClient = new LiveAdsbClient();
+  const warmStartFile = process.env.LIVE_WARMSTART_FILE || path.resolve(__dirname, '../data/live-warmstart.json');
+  const adsbClient = new LiveAdsbClient({ warmStartFile });
   const enrichmentService = new AircraftEnrichmentService();
   const stateFile = process.env.OCEANIC_STATE_FILE || path.resolve(__dirname, '../data/oceanic-anchors.json');
   const oceanicEstimator = new OceanicEstimator({ enrichmentService, stateFile });
@@ -591,14 +611,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
 
   server.listen(PORT, HOST, () => {
     console.log(`[AeroGlobe3D] Public-ready Live ADS-B server listening on http://${HOST}:${PORT}`);
-    // Restore any persisted oceanic anchors and pre-warm global coastal gateways immediately
+    // Restore persisted oceanic anchors + recent live warm-start snapshot immediately
     oceanicEstimator.startPersistence();
     adsbClient.startWarmup();
   });
 
   const gracefulShutdown = async () => {
     try {
-      await oceanicEstimator.savePersistedState();
+      await Promise.allSettled([
+        oceanicEstimator.savePersistedState(),
+        adsbClient.saveWarmStartState()
+      ]);
     } catch {
       // Ignore
     }

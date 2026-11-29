@@ -54,6 +54,9 @@ const state = {
   panelMode: 'none',
   lastSyncMs: performance.now(),
   lastUpdatedAt: null,
+  renderedPos: new Map(),
+  blends: new Map(),
+  selectedTrackTimer: null,
   eventSource: null,
   pollTimer: null
 };
@@ -117,6 +120,7 @@ const globe = new Globe3D(canvas, {
       state.selectedIcao = null;
       state.selectedAirport = null;
       state.followSelected = false;
+      stopSelectedTracker();
       if (state.panelMode === 'detail' || state.panelMode === 'airport') {
         setPanelMode('none');
       }
@@ -203,6 +207,54 @@ function extrapolateLiveFlight(flight, dtSec) {
     ...flight,
     lat: lat2 * RAD2DEG,
     lon: nextLon
+  };
+}
+
+function shortestAngleDelta(fromDeg, toDeg) {
+  return ((((toDeg - fromDeg) % 360) + 540) % 360) - 180;
+}
+
+function captureSmoothBlends(incomingFlights, nowMs = performance.now()) {
+  if (!Array.isArray(incomingFlights)) return;
+  for (let i = 0; i < incomingFlights.length; i++) {
+    const f = incomingFlights[i];
+    if (!f || !f.icao24) continue;
+    const prev = state.renderedPos.get(f.icao24);
+    if (!prev) continue;
+    const dLat = f.lat - prev.lat;
+    const dLon = ((((f.lon - prev.lon) % 360) + 540) % 360) - 180;
+    const dHdg = shortestAngleDelta(prev.heading || 0, f.heading || 0);
+    if (Math.abs(dLat) < 2.5 && Math.abs(dLon) < 2.5 &&
+        (Math.abs(dLat) > 0.0004 || Math.abs(dLon) > 0.0004 || Math.abs(dHdg) > 1.2)) {
+      state.blends.set(f.icao24, {
+        offLat: -dLat,
+        offLon: -dLon,
+        offHdg: -dHdg,
+        startMs: nowMs,
+        durationMs: 1200
+      });
+    }
+  }
+}
+
+function applySmoothBlend(flight, nowMs) {
+  const b = state.blends.get(flight.icao24);
+  if (!b) return flight;
+  const u = (nowMs - b.startMs) / b.durationMs;
+  if (u >= 1) {
+    state.blends.delete(flight.icao24);
+    return flight;
+  }
+  const rem = (1 - Math.max(0, u)) ** 3; // Cubic ease-out decay 1 -> 0
+  let lon = flight.lon + b.offLon * rem;
+  if (lon > 180) lon -= 360;
+  if (lon < -180) lon += 360;
+  const heading = (((flight.heading || 0) + b.offHdg * rem) % 360 + 360) % 360;
+  return {
+    ...flight,
+    lat: flight.lat + b.offLat * rem,
+    lon,
+    heading
   };
 }
 
@@ -328,6 +380,60 @@ function setPanelMode(mode) {
   if (mode === 'airport') renderAirportDetail();
 }
 
+function stopSelectedTracker() {
+  if (state.selectedTrackTimer) {
+    clearInterval(state.selectedTrackTimer);
+    state.selectedTrackTimer = null;
+  }
+}
+
+async function pollSelectedFlightHighFreq(icao24) {
+  if (!state.backendAvailable || document.hidden || state.selectedIcao !== icao24) return;
+  const cur = state.rawFlights.find((item) => item.icao24 === icao24);
+  if (cur && cur.estimated) return;
+  try {
+    const res = await fetch(apiUrl(`/api/flights/${encodeURIComponent(icao24)}?live=1`), { cache: 'no-store' });
+    if (!res.ok || state.selectedIcao !== icao24) return;
+    const data = await res.json();
+    const fresh = data?.flight;
+    if (!fresh || fresh.icao24 !== icao24) return;
+
+    const nowMs = performance.now();
+    fresh._syncMs = nowMs;
+    if (Array.isArray(data.track) && data.track.length > 0) {
+      const existing = state.trackHistory.get(icao24) || [];
+      if (data.track.length > existing.length) {
+        state.trackHistory.set(icao24, data.track.slice(-60));
+      }
+    }
+    recordTrackPoints([fresh]);
+    captureSmoothBlends([fresh], nowMs);
+
+    const rawIdx = state.rawFlights.findIndex((item) => item.icao24 === icao24);
+    if (rawIdx >= 0) {
+      state.rawFlights[rawIdx] = { ...state.rawFlights[rawIdx], ...fresh };
+    }
+    const visIdx = state.flights.findIndex((item) => item.icao24 === icao24);
+    if (visIdx >= 0) {
+      state.flights[visIdx] = { ...state.flights[visIdx], ...fresh };
+    }
+    if (state.panelMode === 'detail' && state.selectedIcao === icao24) {
+      renderFlightDetail();
+    }
+  } catch {
+    // Non-fatal; 6s global feed remains active
+  }
+}
+
+function startSelectedTracker(icao24) {
+  stopSelectedTracker();
+  if (!icao24 || !state.backendAvailable) return;
+  pollSelectedFlightHighFreq(icao24);
+  state.selectedTrackTimer = setInterval(() => {
+    pollSelectedFlightHighFreq(icao24);
+  }, 4500);
+}
+
 function selectFlight(icao24, fly = true) {
   state.selectedAirport = null;
   globe.selectedAirportIata = null;
@@ -337,6 +443,7 @@ function selectFlight(icao24, fly = true) {
   renderFlightDetail();
   const f = state.rawFlights.find((item) => item.icao24 === icao24);
   if (f) fetchFlightEnrichment(f);
+  startSelectedTracker(icao24);
 }
 
 async function fetchAirportMetarClient(airport) {
@@ -371,6 +478,7 @@ async function fetchAirportMetarClient(airport) {
 function selectAirport(airport, fly = true) {
   state.selectedIcao = null;
   state.followSelected = false;
+  stopSelectedTracker();
   globe.setSelectedFlight(null, false);
   globe.selectedAirportIata = airport.iata;
   state.selectedAirport = airport;
@@ -1003,10 +1111,13 @@ function handleLivePayload(payload) {
   if (!payload || payload.skipped) return;
 
   if (payload.ok) {
+    const nowMs = performance.now();
+    const incoming = payload.flights || [];
+    captureSmoothBlends(incoming, nowMs);
     state.activeSource = payload.activeSource || state.provider;
     state.lastScanProgress = payload.scanProgress || null;
-    state.rawFlights = payload.flights || [];
-    state.lastSyncMs = performance.now();
+    state.rawFlights = incoming;
+    state.lastSyncMs = nowMs;
     state.lastUpdatedAt = payload.updatedAt || Date.now();
     recordTrackPoints(state.rawFlights);
 
@@ -1238,6 +1349,7 @@ function bindUI() {
       if (state.panelMode === 'detail') {
         state.selectedIcao = null;
         state.followSelected = false;
+        stopSelectedTracker();
         globe.setSelectedFlight(null);
       }
       setPanelMode('none');
@@ -1248,6 +1360,7 @@ function bindUI() {
   document.getElementById('close-detail-btn').addEventListener('click', () => {
     state.selectedIcao = null;
     state.followSelected = false;
+    stopSelectedTracker();
     globe.setSelectedFlight(null);
     setPanelMode('none');
   });
@@ -1440,9 +1553,10 @@ function updateClock() {
 }
 
 function animate(now) {
-  const elapsedSec = (now - state.lastSyncMs) / 1000;
   const smoothFlights = state.flights.map((f) => {
-    const moved = extrapolateLiveFlight(f, elapsedSec);
+    const dtSec = (now - (f._syncMs ?? state.lastSyncMs)) / 1000;
+    const moved = applySmoothBlend(extrapolateLiveFlight(f, dtSec), now);
+    state.renderedPos.set(moved.icao24, { lat: moved.lat, lon: moved.lon, heading: moved.heading });
     return moved.icao24 === state.selectedIcao ? applyEnrichmentToFlight(moved) : moved;
   });
   globe.setFlights(smoothFlights);
