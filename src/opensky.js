@@ -5,6 +5,7 @@ import { resolveAircraftCountry, decodeCallsign } from '../public/aviation-meta.
 const OPENSKY_STATES_URL = 'https://opensky-network.org/api/states/all';
 const OPENSKY_OAUTH_URL = 'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token';
 const ADSBFI_BASE_URL = 'https://opendata.adsb.fi/api/v3';
+const ADSBFI_V2_BASE_URL = 'https://opendata.adsb.fi/api/v2';
 const ADSBLOL_BASE_URL = 'https://api.adsb.lol/v2';
 const FLYITALY_GLOBAL_URL = 'https://api.flyitalyadsb.com/v2/lat/0/lon/0/dist/20040';
 const UPSTASH_WARMSTART_KEY = 'aeroglobe:live_warmstart:v1';
@@ -903,13 +904,20 @@ export class LiveAdsbClient {
       if (fiGlobal.ok && fiGlobal.flights.length > 0) return fiGlobal;
     }
 
-    // Global mode priority 2: OpenSky Network single-request global (shared 20s cache)
-    const globalRes = await this.fetchOpenSky();
-    if (globalRes.ok && globalRes.flights.length > 0) {
-      return globalRes;
+    // Global mode priority 2: OpenSky Network single-request global
+    // Authenticated accounts fetch synchronously; anonymous cloud IPs refresh in background to avoid 7s timeout stalls!
+    const hasOpenSkyAuth = Boolean((this.clientId && this.clientSecret) || (this.username && this.password));
+    let globalRes = { ok: false, error: null, flights: [] };
+    if (hasOpenSkyAuth || (this.cachedOpenSky.length > 0 && Date.now() - this.lastOpenSkySuccessMs < 90_000)) {
+      globalRes = await this.fetchOpenSky();
+      if (globalRes.ok && globalRes.flights.length > 0) {
+        return globalRes;
+      }
+    } else if (Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky) {
+      this.fetchOpenSky().catch(() => {});
     }
 
-    // Global mode priority 3: 98-cell shared planetary cache (ZERO per-visitor upstream spikes!)
+    // Global mode priority 3: 103-cell shared planetary cache (ZERO per-visitor upstream spikes!)
     this._ensureHubHarvesterRunning();
     this._enqueueFocusAreaThrottled(lat, lon);
     if (this.hubFlights.size === 0) {
@@ -1092,8 +1100,53 @@ export class LiveAdsbClient {
     }
   }
 
+  async _fetchJsonWithFailover(pathSuffix, timeoutMs = 5500) {
+    const now = Date.now();
+    const candidates = [];
+    if (now >= this.adsbLolBackoffUntilMs) {
+      candidates.push({ provider: 'adsblol', url: `${ADSBLOL_BASE_URL}${pathSuffix}` });
+    }
+    if (now >= this.adsbFiBackoffUntilMs) {
+      candidates.push({ provider: 'adsbfi', url: `${ADSBFI_V2_BASE_URL}${pathSuffix}` });
+    }
+    if (candidates.length === 0) {
+      return { ok: false, skipped: true, error: 'All single/special providers backed off', data: null, provider: null };
+    }
+
+    let lastErr = 'upstream unavailable';
+    for (const c of candidates) {
+      if (c.provider === 'adsbfi') {
+        const waitMs = this.minProviderIntervalMs - (Date.now() - this.lastAdsbFiCallMs);
+        if (waitMs > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1200)));
+        }
+        this.lastAdsbFiCallMs = Date.now();
+      }
+      try {
+        const res = await fetch(c.url, {
+          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!res.ok) {
+          lastErr = `${c.provider} HTTP ${res.status}`;
+          if (res.status === 429 || res.status === 403) {
+            if (c.provider === 'adsblol') this.adsbLolBackoffUntilMs = Date.now() + 60_000;
+            else this.adsbFiBackoffUntilMs = Date.now() + 60_000;
+          }
+          continue;
+        }
+        const data = await res.json();
+        return { ok: true, provider: c.provider, data };
+      } catch (err) {
+        lastErr = err?.message || `${c.provider} fetch error`;
+      }
+    }
+    return { ok: false, error: lastErr, data: null, provider: null };
+  }
+
   /**
-   * Dedicated 4-second high-frequency live tracking for a single selected/followed aircraft via adsb.lol /v2/icao/{hex}.
+   * Dedicated 4-second high-frequency live tracking for a single selected/followed aircraft.
+   * Uses adsb.lol /v2/icao/{hex} with automatic failover to adsb.fi /api/v2/icao/{hex}.
    * Globally cached (4s TTL) and deduplicated so concurrent viewers of the same plane share 1 upstream call.
    */
   async fetchSingleAircraftLive(icao24) {
@@ -1106,49 +1159,36 @@ export class LiveAdsbClient {
     if (cached && now - cached.at < 4000) {
       return { ok: Boolean(cached.flight), cached: true, flight: cached.flight };
     }
-    if (now < this.adsbLolBackoffUntilMs) {
-      return { ok: false, skipped: true, error: 'adsb.lol backoff active', flight: null };
-    }
     if (this.singleAircraftInFlight.has(hex)) {
       return this.singleAircraftInFlight.get(hex);
     }
 
     const work = (async () => {
       this.upstreamCallCounts.singleIcao++;
-      try {
-        const res = await fetch(`${ADSBLOL_BASE_URL}/icao/${encodeURIComponent(hex)}`, {
-          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-          signal: AbortSignal.timeout(5500)
-        });
-        if (!res.ok) {
-          if (res.status === 429 || res.status === 403) {
-            this.adsbLolBackoffUntilMs = Date.now() + 60_000;
-          }
-          return { ok: false, error: `adsb.lol ICAO HTTP ${res.status}`, flight: null };
-        }
-        const data = await res.json();
-        const list = Array.isArray(data?.ac) ? data.ac : (Array.isArray(data?.aircraft) ? data.aircraft : []);
-        const nowSec = Math.floor(Date.now() / 1000);
-        let parsed = null;
-        for (const ac of list) {
-          const f = parseAdsbFiAircraft(ac, nowSec, 'adsblol');
-          if (f) {
-            parsed = f;
-            break;
-          }
-        }
-        this.singleAircraftCache.set(hex, { at: Date.now(), flight: parsed });
-        if (this.singleAircraftCache.size > 400) {
-          const oldest = this.singleAircraftCache.keys().next().value;
-          if (oldest) this.singleAircraftCache.delete(oldest);
-        }
-        if (parsed && !parsed.onGround) {
-          this._mergeIntoHubCache([parsed]);
-        }
-        return { ok: Boolean(parsed), cached: false, flight: parsed };
-      } catch (err) {
-        return { ok: false, error: err?.message || 'single ICAO fetch error', flight: null };
+      const res = await this._fetchJsonWithFailover(`/icao/${encodeURIComponent(hex)}`, 5500);
+      if (!res.ok) {
+        return { ok: false, skipped: Boolean(res.skipped), error: res.error, flight: null };
       }
+      const data = res.data;
+      const list = Array.isArray(data?.ac) ? data.ac : (Array.isArray(data?.aircraft) ? data.aircraft : []);
+      const nowSec = Math.floor(Date.now() / 1000);
+      let parsed = null;
+      for (const ac of list) {
+        const f = parseAdsbFiAircraft(ac, nowSec, res.provider || 'adsblol');
+        if (f) {
+          parsed = f;
+          break;
+        }
+      }
+      this.singleAircraftCache.set(hex, { at: Date.now(), flight: parsed });
+      if (this.singleAircraftCache.size > 400) {
+        const oldest = this.singleAircraftCache.keys().next().value;
+        if (oldest) this.singleAircraftCache.delete(oldest);
+      }
+      if (parsed && !parsed.onGround) {
+        this._mergeIntoHubCache([parsed]);
+      }
+      return { ok: Boolean(parsed), cached: false, provider: res.provider, flight: parsed };
     })().finally(() => {
       this.singleAircraftInFlight.delete(hex);
     });
@@ -1158,11 +1198,10 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Fetch global military (/v2/mil) and emergency squawk (/v2/sqk/7700|7600|7500) aircraft worldwide
-   * in 2 lightweight calls every 65s so military & emergency flights outside the 103 hubs are never missed.
+   * Fetch global military (/mil) and emergency squawk (/sqk/7700|7600|7500) aircraft worldwide
+   * with automatic failover between adsb.lol v2 and adsb.fi v2 so Render shared-IP 429s never drop coverage.
    */
   async fetchGlobalSpecialFeeds() {
-    if (Date.now() < this.adsbLolBackoffUntilMs) return { ok: false, skipped: true };
     const sqkList = ['7700', '7600', '7500'];
     const sqk = sqkList[this.specialFeedCycle % sqkList.length];
     this.specialFeedCycle++;
@@ -1170,55 +1209,39 @@ export class LiveAdsbClient {
     const merged = [];
     let milCount = 0;
     let emergencyCount = 0;
+    let usedProvider = null;
 
-    try {
-      this.upstreamCallCounts.special++;
-      const milRes = await fetch(`${ADSBLOL_BASE_URL}/mil`, {
-        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-        signal: AbortSignal.timeout(6500)
-      });
-      if (milRes.ok) {
-        const data = await milRes.json();
-        const list = Array.isArray(data?.ac) ? data.ac : [];
-        const nowSec = Math.floor(Date.now() / 1000);
-        for (const ac of list) {
-          const f = parseAdsbFiAircraft(ac, nowSec, 'adsblol');
-          if (f && !f.onGround) {
-            f.isMilitary = true;
-            merged.push(f);
-            milCount++;
-          }
+    this.upstreamCallCounts.special++;
+    const milRes = await this._fetchJsonWithFailover('/mil', 6500);
+    if (milRes.ok) {
+      usedProvider = milRes.provider;
+      const list = Array.isArray(milRes.data?.ac) ? milRes.data.ac : (Array.isArray(milRes.data?.aircraft) ? milRes.data.aircraft : []);
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const ac of list) {
+        const f = parseAdsbFiAircraft(ac, nowSec, milRes.provider || 'adsblol');
+        if (f && !f.onGround) {
+          f.isMilitary = true;
+          merged.push(f);
+          milCount++;
         }
-      } else if (milRes.status === 429 || milRes.status === 403) {
-        this.adsbLolBackoffUntilMs = Date.now() + 60_000;
-        return { ok: false, error: `adsb.lol mil HTTP ${milRes.status}` };
       }
-    } catch {
-      // Non-fatal
     }
 
-    // Also poll emergency squawk (always check 7700 on even cycles, 7600/7500 on odd cycles)
+    // Also poll emergency squawk (7700 on odd cycles, rotating 7600/7500 on even cycles)
     const sqkToCheck = this.specialFeedCycle % 2 === 1 ? '7700' : sqk;
-    try {
-      this.upstreamCallCounts.special++;
-      const emRes = await fetch(`${ADSBLOL_BASE_URL}/sqk/${sqkToCheck}`, {
-        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-        signal: AbortSignal.timeout(5500)
-      });
-      if (emRes.ok) {
-        const data = await emRes.json();
-        const list = Array.isArray(data?.ac) ? data.ac : [];
-        const nowSec = Math.floor(Date.now() / 1000);
-        for (const ac of list) {
-          const f = parseAdsbFiAircraft(ac, nowSec, 'adsblol');
-          if (f && !f.onGround) {
-            merged.push(f);
-            emergencyCount++;
-          }
+    this.upstreamCallCounts.special++;
+    const emRes = await this._fetchJsonWithFailover(`/sqk/${sqkToCheck}`, 5500);
+    if (emRes.ok) {
+      usedProvider = usedProvider || emRes.provider;
+      const list = Array.isArray(emRes.data?.ac) ? emRes.data.ac : (Array.isArray(emRes.data?.aircraft) ? emRes.data.aircraft : []);
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const ac of list) {
+        const f = parseAdsbFiAircraft(ac, nowSec, emRes.provider || 'adsblol');
+        if (f && !f.onGround) {
+          merged.push(f);
+          emergencyCount++;
         }
       }
-    } catch {
-      // Non-fatal
     }
 
     if (merged.length > 0) {
@@ -1227,9 +1250,10 @@ export class LiveAdsbClient {
     this.specialFeeds = {
       milCount,
       emergencyCount,
+      provider: usedProvider,
       lastAt: new Date().toISOString()
     };
-    return { ok: true, milCount, emergencyCount };
+    return { ok: Boolean(milRes.ok || emRes.ok), provider: usedProvider, milCount, emergencyCount };
   }
 
   _ensureSpecialFeedRunning() {

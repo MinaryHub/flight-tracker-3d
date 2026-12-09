@@ -6,6 +6,7 @@ export const I18N_DICTIONARY = {
     pageTitle: 'AeroGlobe 3D — Global Live ADS-B Flight Tracker',
     langToggleTitle: 'Switch language (EN / 한국어)',
     langButton: '한국어',
+    themeToggleTitle: 'Toggle Light / Dark theme (T)',
 
     // Top HUD
     modeGlobal: 'Global',
@@ -198,6 +199,7 @@ export const I18N_DICTIONARY = {
     pageTitle: 'AeroGlobe 3D — 전 세계 실시간 ADS-B 항공기 추적기',
     langToggleTitle: '언어 전환 (English / 한국어)',
     langButton: 'EN',
+    themeToggleTitle: '라이트 / 다크 테마 전환 (T)',
 
     // Top HUD
     modeGlobal: '전세계',

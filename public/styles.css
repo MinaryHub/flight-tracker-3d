@@ -92,7 +92,7 @@ body {
 .hud-top-left {
   top: 16px;
   left: 16px;
-  width: min(428px, calc(100vw - 32px));
+  width: min(462px, calc(100vw - 32px));
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -1354,5 +1354,86 @@ body {
   border-color: rgba(56, 189, 248, 0.6);
   color: #e0f2fe;
 }
+
+.theme-toggle-btn {
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 34, 58, 0.72);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.theme-toggle-btn:hover {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.6);
+}
+
+/* Crisp Light Theme Overrides */
+body.light-theme {
+  --bg-deep: #eaf1f8;
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-strong: rgba(255, 255, 255, 0.96);
+  --surface-hover: rgba(226, 238, 250, 0.85);
+  --border-subtle: rgba(15, 23, 42, 0.14);
+  --border-strong: rgba(15, 23, 42, 0.28);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent-sky: #0284c7;
+  --accent-amber: #b45309;
+  --accent-emerald: #15803d;
+  --accent-danger: #dc2626;
+}
+
+body.light-theme .hud-top-left,
+body.light-theme .hud-bottom-left,
+body.light-theme .hud-bottom-right,
+body.light-theme .hud-right {
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+}
+
+body.light-theme #flight-search,
+body.light-theme .telemetry-cell,
+body.light-theme .metar-cell,
+body.light-theme .metar-raw,
+body.light-theme .live-signal-banner,
+body.light-theme .route-banner,
+body.light-theme .extra-specs-card,
+body.light-theme .profile-box,
+body.light-theme .metar-card {
+  background: rgba(241, 245, 249, 0.9);
+}
+
+body.light-theme .list-toggle-btn,
+body.light-theme .lang-toggle-btn,
+body.light-theme .theme-toggle-btn,
+body.light-theme .secondary-btn,
+body.light-theme .toggle-btn,
+body.light-theme .chip-btn,
+body.light-theme .mode-switch,
+body.light-theme .fab-btn {
+  background: rgba(241, 245, 249, 0.92);
+  color: var(--text-primary);
+}
+
+body.light-theme .mode-btn.active,
+body.light-theme .toggle-btn.active,
+body.light-theme .chip-btn.active,
+body.light-theme .legend-filter-btn.active {
+  background: rgba(2, 132, 199, 0.16);
+  border-color: rgba(2, 132, 199, 0.55);
+  color: #0369a1;
+}
+
+body.light-theme .hover-tooltip {
+  background: rgba(255, 255, 255, 0.96);
+  color: #0f172a;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+}
+
 
 

@@ -90,8 +90,22 @@ const centerBtn = document.getElementById('center-flight-btn');
 const shareBtn = document.getElementById('share-flight-btn');
 const refreshBtn = document.getElementById('refresh-live-btn');
 const langToggleBtn = document.getElementById('lang-toggle-btn');
+const themeToggleBtn = document.getElementById('theme-toggle-btn');
 
 let cameraFetchTimer = null;
+let payloadTickCount = 0;
+
+function readInitialTheme() {
+  try {
+    const param = urlParams.get('theme');
+    if (param === 'light' || param === 'dark') return param === 'light';
+    return window.localStorage?.getItem('aeroglobe_theme') === 'light';
+  } catch {
+    return false;
+  }
+}
+
+state.isLight = readInitialTheme();
 
 const initLat = Number.isFinite(Number(urlParams.get('lat'))) && urlParams.has('lat') ? Number(urlParams.get('lat')) : 36;
 const initLon = Number.isFinite(Number(urlParams.get('lon'))) && urlParams.has('lon') ? Number(urlParams.get('lon')) : 128;
@@ -107,6 +121,7 @@ const globe = new Globe3D(canvas, {
   dayNight: true,
   showTrails: true,
   showAirports: true,
+  isLight: state.isLight,
   lang: getLang(),
   onCameraSettled: () => {
     if (!state.backendAvailable) return;
@@ -1107,6 +1122,43 @@ function formatSourceTitle(src, scanProgress) {
   return 'LIVE · ADS-B';
 }
 
+function pruneClientCaches(activeFlights) {
+  const activeSet = new Set();
+  for (let i = 0; i < activeFlights.length; i++) {
+    if (activeFlights[i]?.icao24) activeSet.add(activeFlights[i].icao24);
+  }
+  for (const k of state.renderedPos.keys()) {
+    if (!activeSet.has(k)) state.renderedPos.delete(k);
+  }
+  for (const k of state.blends.keys()) {
+    if (!activeSet.has(k)) state.blends.delete(k);
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (state.trackHistory.size > 2000) {
+    for (const [k, hist] of state.trackHistory.entries()) {
+      if (k === state.selectedIcao) continue;
+      if (!hist.length || nowSec - hist[hist.length - 1].ts > 900) {
+        state.trackHistory.delete(k);
+      }
+    }
+  }
+  if (state.enrichmentCache.size > 800) {
+    const excess = state.enrichmentCache.size - 600;
+    let removed = 0;
+    for (const k of state.enrichmentCache.keys()) {
+      if (k === state.selectedIcao) continue;
+      state.enrichmentCache.delete(k);
+      if (++removed >= excess) break;
+    }
+  }
+  if (state.metarCache.size > 120) {
+    const nowMs = Date.now();
+    for (const [k, v] of state.metarCache.entries()) {
+      if (nowMs - v.at > 30 * 60_000) state.metarCache.delete(k);
+    }
+  }
+}
+
 function handleLivePayload(payload) {
   if (!payload || payload.skipped) return;
 
@@ -1120,6 +1172,9 @@ function handleLivePayload(payload) {
     state.lastSyncMs = nowMs;
     state.lastUpdatedAt = payload.updatedAt || Date.now();
     recordTrackPoints(state.rawFlights);
+    if (++payloadTickCount % 20 === 0 || state.renderedPos.size > 8000) {
+      pruneClientCaches(incoming);
+    }
 
     statusDotEl.className = 'status-dot';
     sourceLabelEl.textContent = formatSourceTitle(state.activeSource, payload.scanProgress);
@@ -1471,6 +1526,27 @@ function bindUI() {
     if (f) globe.flyTo(f.lat, f.lon, Math.max(globe.targetZoom, 2.3));
   });
 
+  function applyTheme(isLight) {
+    state.isLight = Boolean(isLight);
+    document.body.classList.toggle('light-theme', state.isLight);
+    globe.setOption('isLight', state.isLight);
+    if (themeToggleBtn) {
+      themeToggleBtn.textContent = state.isLight ? '☾' : '☀';
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute('content', state.isLight ? '#eaf1f8' : '#040b15');
+    try {
+      window.localStorage?.setItem('aeroglobe_theme', state.isLight ? 'light' : 'dark');
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
+  applyTheme(state.isLight);
+
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => applyTheme(!state.isLight));
+  }
+
   if (langToggleBtn) {
     langToggleBtn.addEventListener('click', () => {
       const next = getLang() === 'en' ? 'ko' : 'en';
@@ -1483,6 +1559,49 @@ function bindUI() {
       applySearchFilter();
     });
   }
+
+  // Global keyboard shortcuts (/, Esc, +, -, Space, F, L, T)
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target?.tagName || '').toLowerCase();
+    const isTyping = tag === 'input' || tag === 'textarea' || e.target?.isContentEditable;
+
+    if (e.key === 'Escape') {
+      if (isTyping && e.target === searchInputEl) {
+        searchInputEl.blur();
+      }
+      state.selectedIcao = null;
+      state.selectedAirport = null;
+      state.followSelected = false;
+      stopSelectedTracker();
+      globe.setSelectedFlight(null, false);
+      globe.selectedAirportIata = null;
+      setPanelMode('none');
+      return;
+    }
+    if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.key === '/') {
+      e.preventDefault();
+      const hudTopEl = document.getElementById('hud-top');
+      if (hudTopEl) hudTopEl.classList.add('search-open');
+      searchInputEl.focus();
+      searchInputEl.select();
+    } else if (e.key === '+' || e.key === '=') {
+      globe.targetZoom = Math.min(globe.maxZoom, globe.targetZoom * 1.5);
+    } else if (e.key === '-' || e.key === '_') {
+      globe.targetZoom = Math.max(globe.minZoom, globe.targetZoom / 1.5);
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      const rotBtn = document.getElementById('toggle-rotate');
+      if (rotBtn) rotBtn.click();
+    } else if (e.key === 'f' || e.key === 'F') {
+      if (state.selectedIcao) followBtn.click();
+    } else if (e.key === 'l' || e.key === 'L') {
+      if (langToggleBtn) langToggleBtn.click();
+    } else if (e.key === 't' || e.key === 'T') {
+      applyTheme(!state.isLight);
+    }
+  });
 
   if (shareBtn) {
     shareBtn.addEventListener('click', async () => {
@@ -1499,6 +1618,7 @@ function bindUI() {
       shareParams.set('zoom', Number(Math.max(globe.targetZoom, 2.4)).toFixed(2));
       if (state.categoryFilter) shareParams.set('filter', state.categoryFilter);
       if (getLang() === 'ko') shareParams.set('lang', 'ko');
+      if (state.isLight) shareParams.set('theme', 'light');
       const shareUrl = `${window.location.origin}${window.location.pathname}?${shareParams.toString()}`;
       try {
         window.history.replaceState(null, '', `?${shareParams.toString()}`);
@@ -1570,6 +1690,11 @@ async function init() {
   updateClock();
   setInterval(updateClock, 1000);
   requestAnimationFrame(animate);
+
+  // Register lightweight PWA Service Worker for static assets & world-geo.json caching
+  if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
 
   // Load 50m high-detail coastlines, country borders & lakes in parallel with backend detection
   loadDetailedGeo();

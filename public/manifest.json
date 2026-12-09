@@ -1,7 +1,7 @@
 {
-  "name": "AeroGlobe 3D — 전 세계 실시간 항공기 추적기",
+  "name": "AeroGlobe 3D — Global Live ADS-B Flight Tracker",
   "short_name": "AeroGlobe 3D",
-  "description": "전 세계 실제 비행 중인 항공기의 실시간 ADS-B 위치를 3D 지구본 위에 시각화하는 항공 추적 앱",
+  "description": "Real-time global ADS-B aircraft tracker visualized on an interactive 3D globe with oceanic route estimation and live NOAA METAR weather.",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#040b15",

@@ -813,5 +813,52 @@ test('HTTP GET /api/flights/:icao24?live=1 uses high-frequency single-aircraft t
   }
 });
 
+test('LiveAdsbClient automatically fails over to adsb.fi v2 for single-ICAO & special feeds when adsb.lol is in 429 backoff', async () => {
+  const client = new LiveAdsbClient({ minProviderIntervalMs: 1 });
+  client.adsbLolBackoffUntilMs = Date.now() + 60_000; // Simulate Render shared-IP 429 on adsb.lol
+
+  const requestedUrls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requestedUrls.push(String(url));
+    if (String(url).includes('/api/v2/icao/71be20')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ac: [{ hex: '71be20', flight: 'KAL081  ', lat: 37.5, lon: 126.5, alt_baro: 35000, gs: 480, track: 50 }] };
+        }
+      };
+    }
+    if (String(url).includes('/api/v2/mil')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ac: [{ hex: 'ae1234', flight: 'RCH401  ', lat: 36.0, lon: 128.0, alt_baro: 31000, gs: 450, track: 90, t: 'C17' }] };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return { ac: [] }; } };
+  };
+
+  try {
+    const single = await client.fetchSingleAircraftLive('71be20');
+    assert.equal(single.ok, true);
+    assert.equal(single.provider, 'adsbfi');
+    assert.equal(single.flight.callsign, 'KAL081');
+
+    const special = await client.fetchGlobalSpecialFeeds();
+    assert.equal(special.ok, true);
+    assert.equal(special.provider, 'adsbfi');
+    assert.equal(special.milCount, 1);
+    assert.ok(requestedUrls.every((u) => u.startsWith('https://opendata.adsb.fi/api/v2/')));
+  } finally {
+    globalThis.fetch = origFetch;
+    client.stop();
+  }
+});
+
+
 
 

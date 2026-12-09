@@ -636,6 +636,18 @@ export class Globe3D {
       this._drawAirports(ctx, mat, cx, cy, R, isLight, labelBoxes);
     }
 
+    // 8.5 ATC Radar Range Rings (100 NM / 250 NM) around selected airport or aircraft
+    const selectedAirport = this.selectedAirportIata
+      ? this.airports.find((a) => a.iata === this.selectedAirportIata)
+      : null;
+    const selectedForRing = selectedAirport
+      || (this.selectedIcao && this.zoom >= 1.4
+        ? this.flights.find((f) => f.icao24 === this.selectedIcao)
+        : null);
+    if (selectedForRing && Number.isFinite(selectedForRing.lat) && Number.isFinite(selectedForRing.lon)) {
+      this._drawRadarRangeRings(ctx, selectedForRing.lat, selectedForRing.lon, mat, cx, cy, R, isLight, Boolean(selectedAirport));
+    }
+
     ctx.restore(); // End planet disc clip
 
     // Subtle crisp planet border
@@ -1150,6 +1162,71 @@ export class Globe3D {
         }
       }
     }
+  }
+
+  _drawRadarRangeRings(ctx, centerLat, centerLon, mat, cx, cy, R, isLight, isAirport = false) {
+    const ringsNm = this.zoom >= 10 ? [25, 100, 250] : [100, 250];
+    const phi1 = centerLat * DEG2RAD;
+    const lam1 = centerLon * DEG2RAD;
+    const sinPhi1 = Math.sin(phi1);
+    const cosPhi1 = Math.cos(phi1);
+    const segs = 72;
+
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+
+    for (let rIdx = 0; rIdx < ringsNm.length; rIdx++) {
+      const nm = ringsNm[rIdx];
+      const delta = (nm * 1.852) / 6371.0088;
+      const sinD = Math.sin(delta);
+      const cosD = Math.cos(delta);
+
+      ctx.strokeStyle = isAirport
+        ? (isLight ? 'rgba(2, 132, 199, 0.44)' : 'rgba(56, 189, 248, 0.42)')
+        : (isLight ? 'rgba(180, 83, 9, 0.40)' : 'rgba(251, 191, 36, 0.36)');
+      ctx.lineWidth = rIdx === 0 ? 1.15 : 0.95;
+
+      ctx.beginPath();
+      let penDown = false;
+      let northLabelPt = null;
+
+      for (let i = 0; i <= segs; i++) {
+        const theta = (i / segs) * Math.PI * 2;
+        const sinPhi2 = sinPhi1 * cosD + cosPhi1 * sinD * Math.cos(theta);
+        const phi2 = Math.asin(Math.max(-1, Math.min(1, sinPhi2)));
+        const lam2 = lam1 + Math.atan2(
+          Math.sin(theta) * sinD * cosPhi1,
+          cosD - sinPhi1 * sinPhi2
+        );
+        const vec = latLonToVec3(phi2 * RAD2DEG, lam2 * RAD2DEG);
+        const p = this._projectVec(vec, mat, cx, cy, R);
+        if (p.z > 0.04) {
+          if (i === 0) northLabelPt = p;
+          if (!penDown) {
+            ctx.moveTo(p.x, p.y);
+            penDown = true;
+          } else {
+            ctx.lineTo(p.x, p.y);
+          }
+        } else {
+          penDown = false;
+        }
+      }
+      ctx.stroke();
+
+      if (northLabelPt && northLabelPt.z > 0.18) {
+        const label = `${nm} NM`;
+        ctx.fillStyle = isAirport
+          ? (isLight ? 'rgba(2, 132, 199, 0.82)' : 'rgba(125, 211, 252, 0.78)')
+          : (isLight ? 'rgba(180, 83, 9, 0.82)' : 'rgba(253, 224, 71, 0.78)');
+        ctx.fillText(label, northLabelPt.x, northLabelPt.y - 3);
+      }
+    }
+
+    ctx.restore();
   }
 
   _drawSelectedRouteArc(ctx, flight, mat, cx, cy, R, isLight) {
