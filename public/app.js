@@ -1,5 +1,5 @@
 import { Globe3D } from './globe.js';
-import { LiveBrowserAdsbClient, STATIC_AIRPORTS } from './flight-engine.js';
+import { LiveBrowserAdsbClient, STATIC_AIRPORTS, probeBackendHealth, detectBackendConnection } from './flight-engine.js';
 import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from './aviation-meta.js';
 import { t, getLang, setLang, applyDomTranslations, formatDurationI18n, formatAgeI18n } from './i18n.js';
 
@@ -35,6 +35,9 @@ const state = {
   activeSource: 'opensky',
   lastScanProgress: null,
   backendAvailable: false,
+  backendWaking: false,
+  backendReconnectTimer: null,
+  backendWakeAttempts: 0,
   apiBase: '', // '' for same-origin, or DEFAULT_REMOTE_API_BASE when hosted on static GitHub Pages
   showEstimated: true,
   categoryFilter: urlParams.get('filter') || null,
@@ -1204,6 +1207,16 @@ function handleLivePayload(payload) {
   }
 
   // Strictly real-time ONLY: never inject simulated aircraft on error.
+  if (payload.waking) {
+    statusDotEl.className = 'status-dot warn';
+    sourceLabelEl.textContent = state.rawFlights.length > 0
+      ? t('srcHolding')
+      : t('srcWakingBackend');
+    liveNoticeEl.textContent = payload.error || t('noticeWakingBackend');
+    liveNoticeEl.classList.remove('hidden');
+    return;
+  }
+
   statusDotEl.className = state.rawFlights.length > 0 ? 'status-dot warn' : 'status-dot error';
   sourceLabelEl.textContent = state.rawFlights.length > 0
     ? t('srcHolding')
@@ -1223,6 +1236,55 @@ function stopConnections() {
   }
 }
 
+function stopBackendReconnect() {
+  if (state.backendReconnectTimer) {
+    clearTimeout(state.backendReconnectTimer);
+    state.backendReconnectTimer = null;
+  }
+}
+
+function showBackendWakingStatus() {
+  statusDotEl.className = 'status-dot warn';
+  sourceLabelEl.textContent = state.rawFlights.length > 0 ? t('srcHolding') : t('srcWakingBackend');
+  liveNoticeEl.textContent = t('noticeWakingBackend');
+  liveNoticeEl.classList.remove('hidden');
+}
+
+async function runBackendWakeProbe() {
+  if (state.backendAvailable || !state.backendWaking) {
+    stopBackendReconnect();
+    return;
+  }
+  if (document.hidden) {
+    state.backendReconnectTimer = setTimeout(runBackendWakeProbe, 5000);
+    return;
+  }
+
+  state.backendWakeAttempts++;
+  showBackendWakingStatus();
+  const probe = await probeBackendHealth(state.apiBase, 12000);
+  if (probe.ok) {
+    stopBackendReconnect();
+    state.backendAvailable = true;
+    state.backendWaking = false;
+    state.backendWakeAttempts = 0;
+    loadAirports();
+    connectLiveFeed(true);
+    return;
+  }
+
+  // Keep polling every 4s during cold boot (~90s), then back off to 15s
+  const delayMs = state.backendWakeAttempts < 20 ? 4000 : 15000;
+  state.backendReconnectTimer = setTimeout(runBackendWakeProbe, delayMs);
+}
+
+function startBackendReconnectLoop(immediate = false) {
+  showBackendWakingStatus();
+  if (state.backendReconnectTimer && !immediate) return;
+  stopBackendReconnect();
+  state.backendReconnectTimer = setTimeout(runBackendWakeProbe, immediate ? 0 : 4000);
+}
+
 async function fetchBackendOnce() {
   const lat = Number(globe.targetLat.toFixed(3));
   const lon = Number(((((globe.targetLon + 180) % 360) + 360) % 360 - 180).toFixed(3));
@@ -1232,16 +1294,31 @@ async function fetchBackendOnce() {
     lon: String(lon),
     estimated: state.showEstimated ? '1' : '0'
   });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), { cache: 'no-store' });
+    const res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), {
+      cache: 'no-store',
+      signal: controller.signal
+    });
     if (!res.ok) {
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        handleLivePayload({ ok: false, waking: true, error: t('noticeWakingBackend') });
+        return;
+      }
       handleLivePayload({ ok: false, error: t('errBackendHttp', { status: res.status }) });
       return;
     }
     const payload = await res.json();
     handleLivePayload(payload);
   } catch (err) {
+    if (err?.name === 'AbortError') {
+      handleLivePayload({ ok: false, waking: true, error: t('noticeWakingBackend') });
+      return;
+    }
     handleLivePayload({ ok: false, error: t('errNetwork', { msg: err?.message || 'network' }) });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1259,10 +1336,11 @@ async function fetchDirectOnce(force = false) {
 
 function connectLiveFeed(force = false) {
   stopConnections();
-  statusDotEl.className = 'status-dot warn';
-  sourceLabelEl.textContent = t('srcLoading');
 
   if (state.backendAvailable) {
+    stopBackendReconnect();
+    statusDotEl.className = 'status-dot warn';
+    sourceLabelEl.textContent = t('srcLoading');
     // Reliable JSON polling (6s when active, throttled to 15s when browser tab is hidden)
     let hiddenTicks = 0;
     fetchBackendOnce();
@@ -1279,7 +1357,17 @@ function connectLiveFeed(force = false) {
     return;
   }
 
-  // Static hosting (GitHub Pages): direct browser live ADS-B polling
+  // Configured live backend (Render) is waking from cold start -> keep retrying automatically
+  // instead of permanently trapping the session in browser-direct OpenSky mode.
+  if (state.backendWaking) {
+    startBackendReconnectLoop(force);
+    return;
+  }
+
+  statusDotEl.className = 'status-dot warn';
+  sourceLabelEl.textContent = t('srcLoading');
+
+  // Static hosting with backend explicitly disabled (?api=none): direct browser live ADS-B polling
   fetchDirectOnce(force);
   const intervalMs = state.provider === 'adsbfi' ? 6000 : 20000;
   state.pollTimer = setInterval(() => {
@@ -1287,33 +1375,17 @@ function connectLiveFeed(force = false) {
   }, intervalMs);
 }
 
-async function probeBackendHealth(baseUrl, timeoutMs = 4000) {
-  try {
-    const url = baseUrl ? `${baseUrl.replace(/\/$/, '')}/api/health` : './api/health';
-    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) return false;
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) return false;
-    const data = await res.json();
-    return data?.status === 'ok';
-  } catch {
-    return false;
-  }
-}
-
 async function detectBackend() {
-  // 1) Same-origin Node server (Render or local server)
-  if (await probeBackendHealth('', 2500)) {
-    state.apiBase = '';
-    return true;
-  }
-  // 2) Static hosting (GitHub Pages) -> auto-connect to shared Render live API
   const remoteBase = (urlParams.get('api') || DEFAULT_REMOTE_API_BASE || '').trim();
-  if (remoteBase && await probeBackendHealth(remoteBase, 5000)) {
-    state.apiBase = remoteBase.replace(/\/$/, '');
-    return true;
-  }
-  return false;
+  const result = await detectBackendConnection({
+    remoteBase,
+    sameOriginTimeoutMs: 4000,
+    remoteTimeoutMs: 8000
+  });
+  state.apiBase = result.apiBase;
+  state.backendWaking = result.waking;
+  state.backendWakeAttempts = 0;
+  return result.available;
 }
 
 async function loadAirports() {
@@ -1342,6 +1414,12 @@ function bindUI() {
   });
 
   refreshBtn.addEventListener('click', () => connectLiveFeed(true));
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !state.backendAvailable && state.backendWaking) {
+      startBackendReconnectLoop(true);
+    }
+  });
 
   searchInputEl.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
@@ -1555,6 +1633,8 @@ function bindUI() {
       applyDomTranslations(next);
       if (state.rawFlights.length > 0) {
         sourceLabelEl.textContent = formatSourceTitle(state.activeSource, state.lastScanProgress);
+      } else if (state.backendWaking) {
+        showBackendWakingStatus();
       }
       applySearchFilter();
     });
@@ -1700,7 +1780,7 @@ async function init() {
   loadDetailedGeo();
   state.backendAvailable = await detectBackend();
   await loadAirports();
-  connectLiveFeed(true);
+  connectLiveFeed(!state.backendWaking);
 }
 
 init();

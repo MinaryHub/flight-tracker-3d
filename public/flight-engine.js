@@ -3,6 +3,7 @@
 // Secondary: adsb.fi open data v3 regional real-time ADS-B (https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/250)
 
 import { resolveAircraftCountry, decodeCallsign } from './aviation-meta.js';
+import { t } from './i18n.js';
 
 const OPENSKY_URL = 'https://opensky-network.org/api/states/all';
 const ADSBFI_BASE_URL = 'https://opendata.adsb.fi/api/v3';
@@ -187,6 +188,77 @@ function parseAdsbFiItem(ac, nowSec) {
   };
 }
 
+/**
+ * Probes an AeroGlobe backend `/api/health` endpoint and distinguishes between:
+ *  - ok: backend is awake and healthy
+ *  - definitiveAbsent: static host (HTTP 404/405 or HTML response) with no backend at this origin
+ *  - transient/cold-start: timeout, network error, or HTTP 502/503/504 (e.g. Render free-tier waking up)
+ */
+export async function probeBackendHealth(baseUrl = '', timeoutMs = 6000, fetchImpl = globalThis.fetch) {
+  try {
+    const cleanBase = baseUrl ? baseUrl.replace(/\/$/, '') : '';
+    const url = cleanBase ? `${cleanBase}/api/health` : './api/health';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetchImpl(url, { cache: 'no-store', signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) {
+      const definitiveAbsent = res.status === 404 || res.status === 405;
+      return { ok: false, status: res.status, definitiveAbsent };
+    }
+    const ct = res.headers?.get?.('content-type') || '';
+    if (!ct.includes('application/json')) {
+      return { ok: false, status: res.status, definitiveAbsent: true };
+    }
+    const data = await res.json();
+    return { ok: data?.status === 'ok', status: res.status, definitiveAbsent: false };
+  } catch {
+    return { ok: false, status: 0, definitiveAbsent: false };
+  }
+}
+
+/**
+ * Detects whether a same-origin or configured remote AeroGlobe live backend is awake,
+ * or currently waking from cold start (e.g. Render free-tier standby).
+ * Never traps users in broken browser-direct mode while a real backend is booting.
+ */
+export async function detectBackendConnection({
+  remoteBase = '',
+  sameOriginTimeoutMs = 4000,
+  remoteTimeoutMs = 8000,
+  fetchImpl = globalThis.fetch
+} = {}) {
+  const cleanRemote = (remoteBase || '').trim().replace(/\/$/, '');
+  const disabledRemote = cleanRemote === 'none' || cleanRemote === 'off' || cleanRemote === 'false';
+
+  // 1) Probe same-origin backend (Render direct visit, self-hosted Node, or localhost)
+  const sameProbe = await probeBackendHealth('', sameOriginTimeoutMs, fetchImpl);
+  if (sameProbe.ok) {
+    return { available: true, waking: false, apiBase: '' };
+  }
+  if (!sameProbe.definitiveAbsent) {
+    // Same origin timed out or returned 502/503 (e.g. SW cached HTML loaded while Render boots)
+    return { available: false, waking: true, apiBase: '' };
+  }
+
+  // 2) Same origin is static hosting (e.g. GitHub Pages 404) -> connect to configured remote backend
+  if (cleanRemote && !disabledRemote) {
+    const remoteProbe = await probeBackendHealth(cleanRemote, remoteTimeoutMs, fetchImpl);
+    if (remoteProbe.ok) {
+      return { available: true, waking: false, apiBase: cleanRemote };
+    }
+    if (!remoteProbe.definitiveAbsent) {
+      return { available: false, waking: true, apiBase: cleanRemote };
+    }
+  }
+
+  return { available: false, waking: false, apiBase: '' };
+}
+
 export class LiveBrowserAdsbClient {
   constructor() {
     this.maxFlights = 15000;
@@ -204,7 +276,10 @@ export class LiveBrowserAdsbClient {
       return {
         ok: false,
         source: 'opensky',
-        error: `${this.lastOpenSkyError || 'OpenSky 요청 제한'} (${waitSec}초 후 재시도)`,
+        error: t('errOpenSkyRetry', {
+          reason: this.lastOpenSkyError || t('errOpenSkyRateLimit'),
+          sec: waitSec
+        }),
         flights: []
       };
     }
@@ -217,12 +292,12 @@ export class LiveBrowserAdsbClient {
       clearTimeout(timer);
 
       if (res.status === 429) {
-        this.lastOpenSkyError = 'OpenSky 요청 한도 초과 (HTTP 429)';
+        this.lastOpenSkyError = t('errOpenSkyRateLimit');
         this.openSkyBackoffUntil = now + 60000;
         return { ok: false, source: 'opensky', error: this.lastOpenSkyError, flights: [] };
       }
       if (!res.ok) {
-        this.lastOpenSkyError = `OpenSky 응답 오류 (HTTP ${res.status})`;
+        this.lastOpenSkyError = t('errOpenSkyHttp', { status: res.status });
         this.openSkyBackoffUntil = now + 30000;
         return { ok: false, source: 'opensky', error: this.lastOpenSkyError, flights: [] };
       }
@@ -253,8 +328,8 @@ export class LiveBrowserAdsbClient {
       };
     } catch (err) {
       this.lastOpenSkyError = err?.name === 'AbortError'
-        ? 'OpenSky 응답 시간 초과'
-        : 'OpenSky Network에 연결할 수 없습니다';
+        ? t('errOpenSkyTimeout')
+        : t('errOpenSkyConnect');
       this.openSkyBackoffUntil = now + 25000;
       return { ok: false, source: 'opensky', error: this.lastOpenSkyError, flights: [] };
     }
@@ -279,10 +354,10 @@ export class LiveBrowserAdsbClient {
       clearTimeout(timer);
 
       if (res.status === 429) {
-        return { ok: false, source: 'adsbfi', error: 'adsb.fi 요청 한도 초과 (HTTP 429)', flights: [] };
+        return { ok: false, source: 'adsbfi', error: t('errAdsbFiRateLimit'), flights: [] };
       }
       if (!res.ok) {
-        return { ok: false, source: 'adsbfi', error: `adsb.fi 응답 오류 (HTTP ${res.status})`, flights: [] };
+        return { ok: false, source: 'adsbfi', error: t('errAdsbFiHttp', { status: res.status }), flights: [] };
       }
 
       const data = await res.json();
@@ -305,7 +380,7 @@ export class LiveBrowserAdsbClient {
       return {
         ok: false,
         source: 'adsbfi',
-        error: err?.name === 'AbortError' ? 'adsb.fi 응답 시간 초과' : 'adsb.fi에 연결할 수 없습니다',
+        error: err?.name === 'AbortError' ? t('errAdsbFiTimeout') : t('errAdsbFiConnect'),
         flights: []
       };
     }
@@ -345,7 +420,7 @@ export class LiveBrowserAdsbClient {
       return {
         ok: true,
         activeSource: 'adsbfi',
-        notice: `OpenSky 일시 제한으로 현재 화면 중심 adsb.fi 실시간 ADS-B(반경 250NM) 수신 중`,
+        notice: t('noticeOpenSkyFailover'),
         error: null,
         updatedAt: regionalRes.updatedAt,
         totalRaw: regionalRes.totalRaw,
@@ -357,7 +432,7 @@ export class LiveBrowserAdsbClient {
       ok: false,
       activeSource: 'opensky',
       notice: null,
-      error: globalRes.error || regionalRes.error || '실시간 ADS-B 피드에 연결할 수 없습니다',
+      error: globalRes.error || regionalRes.error || t('errDirectFeedUnavailable'),
       updatedAt: null,
       totalRaw: 0,
       flights: []

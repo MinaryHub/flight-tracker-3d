@@ -1,7 +1,7 @@
 // Lightweight PWA Service Worker for AeroGlobe 3D.
 // Caches static UI assets & 310 KB world-geo.json for instant repeat loads while keeping all live /api/* feeds network-only.
 
-const CACHE_NAME = 'aeroglobe-static-v1';
+const CACHE_NAME = 'aeroglobe-static-v2';
 const STATIC_ASSETS = [
   './',
   './index.html',

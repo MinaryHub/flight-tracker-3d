@@ -11,6 +11,7 @@ import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../
 import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from '../public/aviation-meta.js';
 import { I18N_DICTIONARY, getLang, setLang, t } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
+import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient } from '../public/flight-engine.js';
 import { createAppServer, createIpRateLimiter, parseMetarResponse } from '../src/server.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
@@ -856,6 +857,78 @@ test('LiveAdsbClient automatically fails over to adsb.fi v2 for single-ICAO & sp
   } finally {
     globalThis.fetch = origFetch;
     client.stop();
+  }
+});
+
+test('detectBackendConnection enters waking mode during Render cold start instead of trapping in OpenSky direct fallback', async () => {
+  // 1) GitHub Pages (./api/health -> 404) + Render sleeping (502 / timeout) -> waking: true on remoteBase
+  const ghPagesColdBootFetch = async (url) => {
+    if (String(url) === './api/health') {
+      return { ok: false, status: 404, headers: new Headers({ 'content-type': 'text/html' }) };
+    }
+    return { ok: false, status: 502, headers: new Headers({ 'content-type': 'text/plain' }) };
+  };
+  const r1 = await detectBackendConnection({
+    remoteBase: 'https://flight-tracker-3d.onrender.com',
+    fetchImpl: ghPagesColdBootFetch
+  });
+  assert.deepEqual(r1, {
+    available: false,
+    waking: true,
+    apiBase: 'https://flight-tracker-3d.onrender.com'
+  });
+
+  // 2) Render direct visit with SW-cached HTML while container boots (./api/health -> network error) -> same-origin waking: true
+  const swCachedRenderFetch = async () => {
+    throw new Error('Failed to fetch');
+  };
+  const r2 = await detectBackendConnection({
+    remoteBase: 'https://flight-tracker-3d.onrender.com',
+    fetchImpl: swCachedRenderFetch
+  });
+  assert.deepEqual(r2, {
+    available: false,
+    waking: true,
+    apiBase: ''
+  });
+
+  // 3) Once Render finishes booting, follow-up probeBackendHealth succeeds
+  const awakeProbe = await probeBackendHealth(
+    'https://flight-tracker-3d.onrender.com',
+    4000,
+    async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      async json() { return { status: 'ok' }; }
+    })
+  );
+  assert.deepEqual(awakeProbe, { ok: true, status: 200, definitiveAbsent: false });
+
+  // 4) Explicitly disabling remote backend (?api=none) on static host falls back cleanly
+  const r4 = await detectBackendConnection({
+    remoteBase: 'none',
+    fetchImpl: ghPagesColdBootFetch
+  });
+  assert.deepEqual(r4, { available: false, waking: false, apiBase: '' });
+
+  // 5) LiveBrowserAdsbClient localizes error messages according to active EN/KO language
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('offline'); };
+  try {
+    setLang('en');
+    const client = new LiveBrowserAdsbClient();
+    const enRes = await client.fetchOpenSky(true);
+    assert.equal(enRes.ok, false);
+    assert.equal(enRes.error, 'Unable to connect to OpenSky Network');
+
+    setLang('ko');
+    const koRes = await client.fetchOpenSky(true);
+    assert.equal(koRes.ok, false);
+    assert.equal(koRes.error, 'OpenSky Network에 연결할 수 없습니다');
+  } finally {
+    setLang('en');
+    globalThis.fetch = origFetch;
   }
 });
 
