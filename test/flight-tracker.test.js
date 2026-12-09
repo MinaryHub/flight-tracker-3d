@@ -12,7 +12,8 @@ import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from '..
 import { I18N_DICTIONARY, getLang, setLang, t } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
 import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient } from '../public/flight-engine.js';
-import { createAppServer, createIpRateLimiter, parseMetarResponse } from '../src/server.js';
+import { createAppServer, createRequestHandler, createIpRateLimiter, parseMetarResponse } from '../src/server.js';
+import { normalizeVercelRequestUrl } from '../api/index.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
   assert.equal(classifyAircraftIcon({ aircraftType: 'A388', callsign: 'UAE322' }).kind, 'super_heavy');
@@ -929,6 +930,94 @@ test('detectBackendConnection enters waking mode during Render cold start instea
   } finally {
     setLang('en');
     globalThis.fetch = origFetch;
+  }
+});
+
+test('Vercel serverless handler normalizes rewrite URLs, hydrates once, and serves /api/cron/harvest without background timers', async () => {
+  assert.equal(
+    normalizeVercelRequestUrl('/api/index.js?__route=flights&estimated=1&provider=opensky'),
+    '/api/flights?estimated=1&provider=opensky'
+  );
+  assert.equal(
+    normalizeVercelRequestUrl('/api/index.js?__route=flights/71be20&live=1'),
+    '/api/flights/71be20?live=1'
+  );
+  assert.equal(normalizeVercelRequestUrl('/api/health'), '/api/health');
+
+  let hydrateCalls = 0;
+  let persistCalls = 0;
+  let harvestPairsSeen = 0;
+  const mockAdsbClient = {
+    async loadWarmStartState() {
+      hydrateCalls++;
+      return 12;
+    },
+    async saveWarmStartState() {
+      persistCalls++;
+      return true;
+    },
+    async harvestServerlessBatch({ pairs }) {
+      harvestPairsSeen = pairs;
+      return { pairsCompleted: pairs, totalHarvested: 42, hubCount: 42 };
+    },
+    async fetchLiveFlights() {
+      return { ok: true, source: 'adsb-global', updatedAt: Date.now(), totalRaw: 1, flights: [] };
+    },
+    getStatus() {
+      return { activeSource: 'adsb-global' };
+    }
+  };
+  const mockEstimator = {
+    async loadPersistedState() { return 5; },
+    async savePersistedState() { return true; },
+    async flushLookupsBatch() { return 2; },
+    observeLiveFlights() {},
+    getEstimatedFlights() { return []; },
+    getStats() { return { trackedAnchors: 5 }; }
+  };
+
+  const { handler, close } = createRequestHandler({
+    serverless: true,
+    adsbClient: mockAdsbClient,
+    oceanicEstimator: mockEstimator
+  });
+
+  const invoke = (url) => new Promise((resolve) => {
+    const chunks = [];
+    const req = { method: 'GET', url, headers: { host: 'aeroglobe.vercel.app' }, socket: { remoteAddress: '127.0.0.1' } };
+    const res = {
+      status: 200,
+      headers: {},
+      writeHead(s, h) { this.status = s; this.headers = h || {}; },
+      end(body) {
+        if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body));
+        resolve({ status: this.status, headers: this.headers, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      }
+    };
+    handler(req, res);
+  });
+
+  try {
+    const health = await invoke(normalizeVercelRequestUrl('/api/index.js?__route=health'));
+    assert.equal(health.status, 200);
+    assert.equal(health.json.status, 'ok');
+    assert.equal(health.json.runtime, 'vercel-serverless');
+    assert.equal(health.json.oceanicAnchors, 5);
+    assert.equal(hydrateCalls, 1);
+
+    // Second call must NOT re-hydrate
+    const cron = await invoke(normalizeVercelRequestUrl('/api/index.js?__route=cron/harvest&pairs=3'));
+    assert.equal(cron.status, 200);
+    assert.equal(cron.json.ok, true);
+    assert.equal(cron.json.runtime, 'vercel-serverless');
+    assert.equal(cron.json.pairsCompleted, 3);
+    assert.equal(cron.json.routesResolved, 2);
+    assert.equal(cron.json.persisted, true);
+    assert.equal(hydrateCalls, 1);
+    assert.equal(harvestPairsSeen, 3);
+    assert.equal(persistCalls, 1);
+  } finally {
+    close();
   }
 });
 

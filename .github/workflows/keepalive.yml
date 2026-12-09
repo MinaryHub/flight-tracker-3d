@@ -1,8 +1,8 @@
-name: Keep Render Oceanic Harvester Awake
+name: Keep Global ADS-B & Oceanic Harvester Fresh
 
 on:
   schedule:
-    # Runs every 10 minutes to prevent Render free-tier sleep so oceanic anchors accumulate 24/7
+    # Runs periodically to harvest global ADS-B hubs & keep Upstash oceanic anchors warm 24/7
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
@@ -10,12 +10,23 @@ jobs:
   keepalive:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Render /api/health (skips cleanly if RENDER_APP_URL secret is not set)
+      - name: Harvest Vercel /api/cron/harvest (if VERCEL_APP_URL secret is set)
+        env:
+          VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
+        run: |
+          if [ -z "$VERCEL_APP_URL" ]; then
+            echo "VERCEL_APP_URL secret is not configured; skipping Vercel harvest."
+            exit 0
+          fi
+          BASE="${VERCEL_APP_URL%/}"
+          curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 45 "${BASE}/api/cron/harvest?pairs=5" && echo ""
+
+      - name: Ping Render /api/health (if RENDER_APP_URL secret is set)
         env:
           RENDER_APP_URL: ${{ secrets.RENDER_APP_URL }}
         run: |
           if [ -z "$RENDER_APP_URL" ]; then
-            echo "RENDER_APP_URL secret is not configured yet; skipping keepalive ping."
+            echo "RENDER_APP_URL secret is not configured; skipping Render ping."
             exit 0
           fi
           BASE="${RENDER_APP_URL%/}"

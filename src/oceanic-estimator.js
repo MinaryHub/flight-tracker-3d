@@ -142,8 +142,11 @@ export function isInsideCoverage(lat, lon, hubs, radiusKm = TERRESTRIAL_COVERAGE
 
 export class OceanicEstimator {
   constructor(options = {}) {
+    this.serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
     this.enrichmentService = options.enrichmentService || null;
-    this.stateFile = options.stateFile ?? process.env.OCEANIC_STATE_FILE ?? null;
+    this.stateFile = this.serverless
+      ? (options.stateFile ?? null)
+      : (options.stateFile ?? process.env.OCEANIC_STATE_FILE ?? null);
     this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
     this.persistIntervalMs = Number(options.persistIntervalMs || 60_000);
@@ -296,7 +299,7 @@ export class OceanicEstimator {
   startPersistence() {
     if (!this.stateFile && !(this.upstashUrl && this.upstashToken)) return;
     this.loadPersistedState().catch(() => {});
-    if (this.persistTimer) return;
+    if (this.serverless || this.persistTimer) return;
     this.persistTimer = setInterval(() => {
       this.savePersistedState().catch(() => {});
     }, this.persistIntervalMs);
@@ -394,8 +397,52 @@ export class OceanicEstimator {
     this._ensureLookupWorker();
   }
 
+  async _processOneLookup() {
+    if (!this.enrichmentService || this.lookupQueue.length === 0 || this.lookupBusy) return false;
+    this.lookupBusy = true;
+    const item = this.lookupQueue.shift();
+    this.lookupQueuedSet.delete(item.icao24);
+    try {
+      const res = await this.enrichmentService.lookup(item.icao24, item.callsign);
+      const entry = this.anchors.get(item.icao24);
+      if (entry) {
+        const fr = res?.flightroute;
+        if (fr?.origin && fr?.destination &&
+          typeof fr.origin.lat === 'number' && typeof fr.destination.lat === 'number') {
+          entry.route = fr;
+          entry.routeState = 'resolved';
+        } else {
+          entry.routeState = 'none';
+        }
+        entry.routeCheckedAt = Date.now();
+      }
+      return true;
+    } catch {
+      const entry = this.anchors.get(item.icao24);
+      if (entry) entry.routeState = 'none';
+      return false;
+    } finally {
+      this.lookupBusy = false;
+    }
+  }
+
+  /**
+   * Resolve up to `limit` queued oceanic routes synchronously within a serverless invocation.
+   */
+  async flushLookupsBatch(limit = 3) {
+    if (!this.enrichmentService) return 0;
+    let processed = 0;
+    const maxItems = Math.max(0, Math.min(10, Number(limit) || 0));
+    while (processed < maxItems && this.lookupQueue.length > 0) {
+      const ok = await this._processOneLookup();
+      if (!ok) break;
+      processed++;
+    }
+    return processed;
+  }
+
   _ensureLookupWorker() {
-    if (this.lookupTimer || !this.enrichmentService) return;
+    if (this.serverless || this.lookupTimer || !this.enrichmentService) return;
     // Polite 900ms interval (~1.1 req/s max) to respect adsbdb.com & hexdb.io
     this.lookupTimer = setInterval(async () => {
       if (this.lookupQueue.length === 0) {
@@ -403,30 +450,7 @@ export class OceanicEstimator {
         this.lookupTimer = null;
         return;
       }
-      if (this.lookupBusy) return;
-      this.lookupBusy = true;
-      const item = this.lookupQueue.shift();
-      this.lookupQueuedSet.delete(item.icao24);
-      try {
-        const res = await this.enrichmentService.lookup(item.icao24, item.callsign);
-        const entry = this.anchors.get(item.icao24);
-        if (entry) {
-          const fr = res?.flightroute;
-          if (fr?.origin && fr?.destination &&
-            typeof fr.origin.lat === 'number' && typeof fr.destination.lat === 'number') {
-            entry.route = fr;
-            entry.routeState = 'resolved';
-          } else {
-            entry.routeState = 'none';
-          }
-          entry.routeCheckedAt = Date.now();
-        }
-      } catch {
-        const entry = this.anchors.get(item.icao24);
-        if (entry) entry.routeState = 'none';
-      } finally {
-        this.lookupBusy = false;
-      }
+      await this._processOneLookup();
     }, 900);
     if (typeof this.lookupTimer.unref === 'function') {
       this.lookupTimer.unref();

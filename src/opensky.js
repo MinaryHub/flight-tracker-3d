@@ -398,12 +398,18 @@ export class LiveAdsbClient {
     this.specialFeeds = { milCount: 0, emergencyCount: 0, lastAt: null };
 
     // 1-second cold-boot warm-start persistence (Upstash Redis 5-min TTL + optional local file)
+    this.serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
     this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
-    this.warmStartFile = options.warmStartFile ?? process.env.LIVE_WARMSTART_FILE ?? null;
+    this.warmStartFile = this.serverless
+      ? (options.warmStartFile ?? null)
+      : (options.warmStartFile ?? process.env.LIVE_WARMSTART_FILE ?? null);
     this.warmPersistTimer = null;
     this.warmRestoredCount = 0;
     this.lastWarmPersistAt = null;
+    this.lastServerlessHarvestMs = 0;
+    this.inFlightServerlessBatch = null;
+    this.lastSpecialFeedMs = 0;
 
     this.diagnostics = {
       opensky: { status: 'idle', count: 0, error: null, at: null },
@@ -773,7 +779,7 @@ export class LiveAdsbClient {
   }
 
   _ensureHubHarvesterRunning() {
-    if (this.harvesterTimer) return;
+    if (this.serverless || this.harvesterTimer) return;
     // Dual-provider parallel sweep across 103 global cells (including oceanic gateways):
     // Strictly <= 0.7 req/s per provider when active, and throttles to ~0.35 req/s in 24/7 idle-cruise
     // so coastal departures continuously feed OceanicEstimator even between visitors!
@@ -787,43 +793,7 @@ export class LiveAdsbClient {
       if (this.harvesterBusy) return;
       this.harvesterBusy = true;
       try {
-        const cellA = this.priorityQueue.length > 0
-          ? this.priorityQueue.shift()
-          : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length];
-        if (!cellA._priority) {
-          this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
-        }
-
-        const cellB = this.priorityQueue.length > 0
-          ? this.priorityQueue.shift()
-          : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length];
-        if (!cellB._priority) {
-          this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
-        }
-
-        const [resFi, resLol] = await Promise.all([
-          this.fetchAdsbFi(cellA.lat, cellA.lon, 250),
-          this.fetchAdsbLol(cellB.lat, cellB.lon, 250)
-        ]);
-        const now = Date.now();
-        if (resFi.ok) {
-          this._mergeIntoHubCache(resFi.flights);
-          if (cellA.id) {
-            this.scannedCells.add(cellA.id);
-            if (resFi.flights.length >= 3) {
-              this.activeHubCoverage.set(cellA.id, { lat: cellA.lat, lon: cellA.lon, count: resFi.flights.length, updatedAt: now });
-            }
-          }
-        }
-        if (resLol.ok) {
-          this._mergeIntoHubCache(resLol.flights);
-          if (cellB.id) {
-            this.scannedCells.add(cellB.id);
-            if (resLol.flights.length >= 3) {
-              this.activeHubCoverage.set(cellB.id, { lat: cellB.lat, lon: cellB.lon, count: resLol.flights.length, updatedAt: now });
-            }
-          }
-        }
+        await this._harvestOnePair();
       } finally {
         this.harvesterBusy = false;
       }
@@ -831,6 +801,94 @@ export class LiveAdsbClient {
     if (typeof this.harvesterTimer.unref === 'function') {
       this.harvesterTimer.unref();
     }
+  }
+
+  async _harvestOnePair(focusCell = null) {
+    const cellA = focusCell
+      ? focusCell
+      : (this.priorityQueue.length > 0
+        ? this.priorityQueue.shift()
+        : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length]);
+    if (!focusCell && !cellA._priority) {
+      this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
+    }
+
+    const cellB = this.priorityQueue.length > 0
+      ? this.priorityQueue.shift()
+      : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length];
+    if (!cellB._priority) {
+      this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
+    }
+
+    const [resFi, resLol] = await Promise.all([
+      this.fetchAdsbFi(cellA.lat, cellA.lon, 250),
+      this.fetchAdsbLol(cellB.lat, cellB.lon, 250)
+    ]);
+    const now = Date.now();
+    let harvested = 0;
+    if (resFi.ok) {
+      this._mergeIntoHubCache(resFi.flights);
+      harvested += resFi.flights.length;
+      if (cellA.id) {
+        this.scannedCells.add(cellA.id);
+        if (resFi.flights.length >= 3) {
+          this.activeHubCoverage.set(cellA.id, { lat: cellA.lat, lon: cellA.lon, count: resFi.flights.length, updatedAt: now });
+        }
+      }
+    }
+    if (resLol.ok) {
+      this._mergeIntoHubCache(resLol.flights);
+      harvested += resLol.flights.length;
+      if (cellB.id) {
+        this.scannedCells.add(cellB.id);
+        if (resLol.flights.length >= 3) {
+          this.activeHubCoverage.set(cellB.id, { lat: cellB.lat, lon: cellB.lon, count: resLol.flights.length, updatedAt: now });
+        }
+      }
+    }
+    return harvested;
+  }
+
+  /**
+   * Bounded request-driven global ADS-B harvest for serverless runtimes (Vercel Fluid Compute).
+   * Coalesces concurrent requests so visitor traffic never multiplies upstream API calls.
+   */
+  async harvestServerlessBatch({ lat = 37.46, lon = 126.44, pairs = 2, includeSpecial = false } = {}) {
+    if (this.inFlightServerlessBatch) return this.inFlightServerlessBatch;
+    const count = Math.max(1, Math.min(8, Number(pairs) || 1));
+
+    this.inFlightServerlessBatch = (async () => {
+      let totalHarvested = 0;
+      let pairsCompleted = 0;
+      const includeFocus = Number.isFinite(Number(lat)) && Number.isFinite(Number(lon)) &&
+        (Date.now() - this.lastFocusQuery.at >= 12_000 ||
+          this.lastFocusQuery.lat === null ||
+          Math.abs(lat - this.lastFocusQuery.lat) > 2.5 ||
+          Math.abs(lon - this.lastFocusQuery.lon) > 2.5);
+      if (includeFocus) {
+        this.lastFocusQuery = { lat: Number(lat), lon: Number(lon), at: Date.now() };
+      }
+
+      for (let i = 0; i < count; i++) {
+        const focusCell = i === 0 && includeFocus ? { lat: Number(lat), lon: Number(lon), _priority: true } : null;
+        totalHarvested += await this._harvestOnePair(focusCell);
+        pairsCompleted++;
+        if (i < count - 1) {
+          await new Promise((r) => setTimeout(r, Math.max(250, Math.min(1250, this.minProviderIntervalMs))));
+        }
+      }
+
+      if (includeSpecial) {
+        await this.fetchGlobalSpecialFeeds().catch(() => {});
+      }
+
+      this.lastServerlessHarvestMs = Date.now();
+      return { pairsCompleted, totalHarvested, hubCount: this.hubFlights.size };
+    })().finally(() => {
+      this.inFlightServerlessBatch = null;
+    });
+
+    return this.inFlightServerlessBatch;
   }
 
   _enqueueFocusAreaThrottled(lat, lon) {
@@ -913,15 +971,24 @@ export class LiveAdsbClient {
       if (globalRes.ok && globalRes.flights.length > 0) {
         return globalRes;
       }
-    } else if (Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky) {
+    } else if (!this.serverless && Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky) {
       this.fetchOpenSky().catch(() => {});
     }
 
     // Global mode priority 3: 103-cell shared planetary cache (ZERO per-visitor upstream spikes!)
-    this._ensureHubHarvesterRunning();
-    this._enqueueFocusAreaThrottled(lat, lon);
-    if (this.hubFlights.size === 0) {
-      await this._runSharedColdBoot(lat, lon);
+    if (this.serverless) {
+      if (this.hubFlights.size === 0) {
+        await this.harvestServerlessBatch({ lat, lon, pairs: 3, includeSpecial: true });
+      } else if (Date.now() - this.lastServerlessHarvestMs >= 9_000) {
+        const wantSpecial = Date.now() - this.lastSpecialFeedMs >= 60_000;
+        await this.harvestServerlessBatch({ lat, lon, pairs: 1, includeSpecial: wantSpecial });
+      }
+    } else {
+      this._ensureHubHarvesterRunning();
+      this._enqueueFocusAreaThrottled(lat, lon);
+      if (this.hubFlights.size === 0) {
+        await this._runSharedColdBoot(lat, lon);
+      }
     }
 
     const hubList = this._getHubSnapshot();
@@ -1090,7 +1157,7 @@ export class LiveAdsbClient {
   }
 
   _ensureWarmPersistRunning() {
-    if (this.warmPersistTimer) return;
+    if (this.serverless || this.warmPersistTimer) return;
     if (!this.warmStartFile && !(this.upstashUrl && this.upstashToken)) return;
     this.warmPersistTimer = setInterval(() => {
       this.saveWarmStartState().catch(() => {});
@@ -1247,6 +1314,7 @@ export class LiveAdsbClient {
     if (merged.length > 0) {
       this._mergeIntoHubCache(merged);
     }
+    this.lastSpecialFeedMs = Date.now();
     this.specialFeeds = {
       milCount,
       emergencyCount,
@@ -1257,7 +1325,7 @@ export class LiveAdsbClient {
   }
 
   _ensureSpecialFeedRunning() {
-    if (this.specialFeedTimer) return;
+    if (this.serverless || this.specialFeedTimer) return;
     // Initial gentle sweep 6s after boot so military & 7700 emergency traffic show up immediately
     const initial = setTimeout(() => {
       this.fetchGlobalSpecialFeeds().catch(() => {});
@@ -1314,13 +1382,6 @@ export class LiveAdsbClient {
       },
       diagnostics: this.diagnostics
     };
-  }
-
-  stop() {
-    if (this.harvesterTimer) {
-      clearInterval(this.harvesterTimer);
-      this.harvesterTimer = null;
-    }
   }
 }
 

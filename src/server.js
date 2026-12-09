@@ -182,10 +182,11 @@ function filterFlights(flights, searchQuery) {
   );
 }
 
-export function createAppServer(options = {}) {
-  const adsbClient = options.adsbClient || new LiveAdsbClient();
+export function createRequestHandler(options = {}) {
+  const serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
+  const adsbClient = options.adsbClient || new LiveAdsbClient({ serverless });
   const enrichmentService = options.enrichmentService || new AircraftEnrichmentService();
-  const oceanicEstimator = options.oceanicEstimator || new OceanicEstimator({ enrichmentService });
+  const oceanicEstimator = options.oceanicEstimator || new OceanicEstimator({ enrichmentService, serverless });
   const trackHistory = new Map();
 
   // Production-grade caching & per-IP rate limits (configurable for tests)
@@ -206,6 +207,36 @@ export function createAppServer(options = {}) {
   const metarCache = new Map(); // icao -> { at, data }
   const metarFetcher = options.metarFetcher || null;
   const serverStats = { flightsRequests: 0, snapshotCacheHits: 0, rateLimitedCount: 0 };
+
+  let hydratedOnce = false;
+  let hydrationPromise = null;
+  let lastServerlessPersistMs = 0;
+
+  async function ensureHydrated() {
+    if (!serverless || hydratedOnce) return;
+    if (!hydrationPromise) {
+      hydrationPromise = Promise.allSettled([
+        typeof oceanicEstimator.loadPersistedState === 'function' ? oceanicEstimator.loadPersistedState() : null,
+        typeof adsbClient.loadWarmStartState === 'function' ? adsbClient.loadWarmStartState() : null
+      ]).finally(() => {
+        hydratedOnce = true;
+        hydrationPromise = null;
+      });
+    }
+    await hydrationPromise;
+  }
+
+  async function persistServerlessState(force = false) {
+    if (!serverless) return false;
+    const now = Date.now();
+    if (!force && now - lastServerlessPersistMs < 25_000) return false;
+    lastServerlessPersistMs = now;
+    const results = await Promise.allSettled([
+      typeof adsbClient.saveWarmStartState === 'function' ? adsbClient.saveWarmStartState() : false,
+      typeof oceanicEstimator.savePersistedState === 'function' ? oceanicEstimator.savePersistedState() : false
+    ]);
+    return results.some((r) => r.status === 'fulfilled' && Boolean(r.value));
+  }
 
   // Feed background harvester contacts directly into the oceanic anchor tracker
   if (adsbClient && typeof adsbClient === 'object') {
@@ -236,6 +267,7 @@ export function createAppServer(options = {}) {
   }
 
   async function resolveLiveFlights(params = {}) {
+    await ensureHydrated();
     const provider = params.provider === 'adsbfi' ? 'adsbfi' : 'opensky';
     const lat = Number.isFinite(Number(params.lat)) ? Number(params.lat) : 37.46;
     const lon = Number.isFinite(Number(params.lon)) ? Number(params.lon) : 126.44;
@@ -260,6 +292,10 @@ export function createAppServer(options = {}) {
         if (estimatedCount > 0) {
           combinedFlights = [...result.flights, ...estimated];
         }
+      }
+
+      if (serverless) {
+        await persistServerlessState(false);
       }
     }
 
@@ -361,7 +397,7 @@ export function createAppServer(options = {}) {
 
   const sseClients = new Set();
 
-  const server = http.createServer(async (req, res) => {
+  async function handler(req, res) {
     try {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, CORS_HEADERS);
@@ -374,18 +410,22 @@ export function createAppServer(options = {}) {
       const ip = getClientIp(req);
 
       if (pathname === '/api/health') {
+        await ensureHydrated();
         if (typeof adsbClient.touchActivity === 'function') adsbClient.touchActivity();
         return sendJson(req, res, 200, {
           status: 'ok',
           mode: 'live-only',
+          runtime: serverless ? 'vercel-serverless' : 'node-server',
           uptimeSec: Math.round(process.uptime()),
           oceanicAnchors: oceanicEstimator.getStats().trackedAnchors
         });
       }
 
       if (pathname === '/api/status' || pathname === '/api/debug') {
+        await ensureHydrated();
         return sendJson(req, res, 200, {
           mode: 'live-only',
+          runtime: serverless ? 'vercel-serverless' : 'node-server',
           nodeVersion: process.version,
           upstream: adsbClient.getStatus(),
           oceanic: oceanicEstimator.getStats(),
@@ -393,6 +433,28 @@ export function createAppServer(options = {}) {
           server: { ...serverStats, snapshotCacheMs },
           airportsCount: AIRPORTS.length,
           serverTimeUtc: new Date().toISOString()
+        });
+      }
+
+      if (pathname === '/api/cron/harvest') {
+        await ensureHydrated();
+        const pairs = Math.max(1, Math.min(8, Number(reqUrl.searchParams.get('pairs') || 5)));
+        let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0 };
+        if (typeof adsbClient.harvestServerlessBatch === 'function') {
+          harvestResult = await adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true });
+        }
+        let routesResolved = 0;
+        if (typeof oceanicEstimator.flushLookupsBatch === 'function') {
+          routesResolved = await oceanicEstimator.flushLookupsBatch(4);
+        }
+        const persisted = await persistServerlessState(true);
+        return sendJson(req, res, 200, {
+          ok: true,
+          runtime: serverless ? 'vercel-serverless' : 'node-server',
+          ...harvestResult,
+          routesResolved,
+          oceanicAnchors: oceanicEstimator.getStats().trackedAnchors,
+          persisted
         });
       }
 
@@ -585,17 +647,24 @@ export function createAppServer(options = {}) {
     } catch (err) {
       sendJson(req, res, 500, { error: 'Internal server error', message: err.message });
     }
-  });
+  }
 
-  server.on('close', () => {
+  function close() {
     if (typeof adsbClient.stop === 'function') adsbClient.stop();
     if (typeof oceanicEstimator.stop === 'function') oceanicEstimator.stop();
     for (const c of sseClients) {
       if (!c.res.writableEnded) c.res.end();
     }
     sseClients.clear();
-  });
+  }
 
+  return { handler, close, ensureHydrated, adsbClient, enrichmentService, oceanicEstimator };
+}
+
+export function createAppServer(options = {}) {
+  const { handler, close } = createRequestHandler(options);
+  const server = http.createServer(handler);
+  server.on('close', close);
   return server;
 }
 
