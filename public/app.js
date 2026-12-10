@@ -5,7 +5,7 @@ import { t, getLang, setLang, applyDomTranslations, formatDurationI18n, formatAg
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
-const DEFAULT_REMOTE_API_BASE = 'https://flight-tracker-3d.onrender.com';
+const DEFAULT_REMOTE_API_BASE = 'https://flight-tracker-3d-psi.vercel.app';
 const EMERGENCY_SQUAWK_CODES = new Set(['7700', '7600', '7500']);
 const liveClient = new LiveBrowserAdsbClient();
 const urlParams = new URLSearchParams(window.location.search);

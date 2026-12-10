@@ -4,7 +4,7 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 30,
-      "excludeFiles": "{public/**,screenshots/**,test/**,.github/**,data/**}"
+      "excludeFiles": "{screenshots/**,test/**,.github/**,data/**}"
     }
   },
   "rewrites": [

@@ -1,7 +1,7 @@
 # AeroGlobe 3D — Global Live ADS-B Flight Tracker
 
-> **Live Web App:** https://knoxxr.github.io/flight-tracker-3d/  
-> **Live API Server (Render):** https://flight-tracker-3d.onrender.com/
+> **Live Web App & API (Vercel):** https://flight-tracker-3d-psi.vercel.app/  
+> **GitHub Pages Mirror:** https://minaryhub.github.io/flight-tracker-3d/
 
 A zero-dependency Node.js + HTML5 Canvas 3D globe that visualizes **100% real-time ADS-B aircraft transponder data** worldwide — with Flightradar24-style oceanic route estimation, real aircraft photos, clickable airport NOAA METAR weather boards, and instant **English / 한국어** switching.
 
