@@ -4,7 +4,8 @@ import {
   parseOpenSkyStateVector,
   parseAdsbFiAircraft,
   deadReckonFlight,
-  LiveAdsbClient
+  LiveAdsbClient,
+  GLOBAL_LIVE_HUBS
 } from '../src/opensky.js';
 import { parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
 import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../src/oceanic-estimator.js';
@@ -13,7 +14,7 @@ import { I18N_DICTIONARY, getLang, setLang, t } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
 import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient } from '../public/flight-engine.js';
 import { createAppServer, createRequestHandler, createIpRateLimiter, parseMetarResponse } from '../src/server.js';
-import { normalizeVercelRequestUrl } from '../api/index.js';
+import { normalizeVercelRequestUrl, getVercelWaitUntil } from '../api/index.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
   assert.equal(classifyAircraftIcon({ aircraftType: 'A388', callsign: 'UAE322' }).kind, 'super_heavy');
@@ -1021,6 +1022,230 @@ test('Vercel serverless handler normalizes rewrite URLs, hydrates once, and serv
   }
 });
 
+test('GLOBAL_LIVE_HUBS preserves 103 unique hubs and interleaves first 12 hubs across >= 5 continents', () => {
+  assert.equal(GLOBAL_LIVE_HUBS.length, 103);
+  const uniqueIds = new Set(GLOBAL_LIVE_HUBS.map((h) => h.id));
+  assert.equal(uniqueIds.size, 103);
 
+  const first12Prefixes = new Set(GLOBAL_LIVE_HUBS.slice(0, 12).map((h) => h.id.split('-')[0]));
+  assert.ok(first12Prefixes.size >= 5, `Expected >=5 continental prefixes in first 12 hubs, got ${Array.from(first12Prefixes).join(',')}`);
+  for (const expectedId of ['KR-N', 'UK-S', 'US-NE', 'SEA-MY', 'ME-AE', 'AU-SYD']) {
+    assert.ok(
+      GLOBAL_LIVE_HUBS.slice(0, 12).some((h) => h.id === expectedId),
+      `Expected ${expectedId} in first 12 interleaved hubs`
+    );
+  }
+});
 
+test('LiveAdsbClient persists hubCursor and serves serverless cold start in 1 fast pair while dispatching batch to waitUntil', async () => {
+  const clientA = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+  clientA.hubCursor = 37;
+  const now = Date.now();
+  clientA.hubFlights.set('71be20', {
+    fetchedAt: now - 10_000,
+    flight: { icao24: '71be20', callsign: 'KAL081', lat: 37.5, lon: 126.9, altitudeFt: 35000, speedMs: 240, heading: 90 }
+  });
+  const exported = clientA.exportLiveState(now);
+  assert.equal(exported.hubCursor, 37);
 
+  const clientB = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+  clientB.importLiveState(exported, now + 5_000);
+  assert.equal(clientB.hubCursor, 37);
+
+  const coldClient = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    fetchCalls++;
+    const s = String(url);
+    if (s.includes('/mil') || s.includes('/sqk')) {
+      return { ok: true, status: 200, async json() { return { ac: [] }; } };
+    }
+    const isFi = s.includes('adsb.fi');
+    const hex = isFi ? `aaa${fetchCalls}` : `bbb${fetchCalls}`;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ac: [{ hex, flight: `TST${fetchCalls}  `, lat: 37.5, lon: 126.9, alt_baro: 34000, gs: 460, track: 90 }]
+        };
+      }
+    };
+  };
+
+  const queuedTasks = [];
+
+  try {
+    const res = await coldClient.fetchLiveFlights({
+      lat: 37.5,
+      lon: 126.9,
+      scheduleBackground: (fn) => queuedTasks.push(fn)
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.backgroundScheduled, true);
+    // Synchronous cold boot must have only made 1 pair (2 calls), not blocked on 5+ pairs
+    assert.equal(fetchCalls, 2);
+    assert.equal(queuedTasks.length, 1);
+
+    await Promise.all(queuedTasks.map((fn) => fn()));
+    assert.ok(fetchCalls >= 12, `Expected background batch to run 5 additional pairs + special feeds, got ${fetchCalls} calls`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Verify getVercelWaitUntil reads Fluid Compute request-context symbol cleanly
+  const sym = Symbol.for('@vercel/request-context');
+  const prevSym = globalThis[sym];
+  let captured = null;
+  globalThis[sym] = { get: () => ({ waitUntil: (p) => { captured = p; } }) };
+  try {
+    const wu = getVercelWaitUntil();
+    assert.equal(typeof wu, 'function');
+    const marker = Promise.resolve('ok');
+    wu(marker);
+    assert.equal(captured, marker);
+  } finally {
+    globalThis[sym] = prevSym;
+  }
+});
+
+test('Serverless Viewport-First focus=1 bypasses snapshotCache for uncovered continent and OpenSky OAuth2 shares compact Redis state', async () => {
+  const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+  // Seed only East Asia and put serverless harvest on cooldown so uncovered London relies purely on focus=1
+  const now = Date.now();
+  client.hubFlights.set('71be20', {
+    fetchedAt: now - 5_000,
+    flight: { icao24: '71be20', callsign: 'KAL081', lat: 37.5, lon: 126.9, altitudeFt: 35000, speedMs: 240, heading: 90 }
+  });
+  client.lastServerlessHarvestMs = now;
+  client.lastSpecialFeedMs = now;
+
+  const requestedCoords = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    requestedCoords.push(s);
+    if (s.includes('51.500') || s.includes('51.5')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ac: [
+              { hex: '400a01', flight: 'BAW117  ', lat: 51.47, lon: -0.45, alt_baro: 36000, gs: 470, track: 280 },
+              { hex: '400a02', flight: 'BAW118  ', lat: 51.55, lon: -0.35, alt_baro: 35000, gs: 465, track: 275 },
+              { hex: '400a03', flight: 'BAW119  ', lat: 51.60, lon: -0.50, alt_baro: 34000, gs: 460, track: 270 }
+            ]
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return { ac: [] }; } };
+  };
+
+  const { handler, close } = createRequestHandler({
+    serverless: true,
+    adsbClient: client,
+    snapshotCacheMs: 3000
+  });
+
+  const invoke = (url) => new Promise((resolve) => {
+    const chunks = [];
+    const req = { method: 'GET', url, headers: { host: 'aeroglobe.vercel.app' }, socket: { remoteAddress: '127.0.0.1' } };
+    const res = {
+      status: 200,
+      headers: {},
+      writeHead(s, h) { this.status = s; this.headers = h || {}; },
+      end(body) {
+        if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body));
+        resolve({ status: this.status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      }
+    };
+    handler(req, res, { waitUntil: () => {} });
+  });
+
+  try {
+    // 1) Initial Seoul request populates 3s snapshotCache
+    const asiaRes = await invoke('/api/flights?estimated=0&lat=37.5&lon=126.9&focus=1');
+    assert.equal(asiaRes.json.ok, true);
+    assert.equal(asiaRes.json.liveCount, 1);
+
+    // 2) Immediate pan to London with focus=1 bypasses snapshotCache and loads BAW flights immediately!
+    assert.equal(client.needsViewportFetch(51.5, -0.5), true);
+    const euRes = await invoke('/api/flights?estimated=0&lat=51.5&lon=-0.5&focus=1');
+    assert.equal(euRes.json.ok, true);
+    assert.ok(euRes.json.flights.some((f) => f.callsign === 'BAW117'), 'Expected immediate London viewport flights');
+    assert.equal(client.needsViewportFetch(51.5, -0.5), false);
+
+    // 3) OpenSky OAuth2 Redis compact cache shares snapshot across serverless instances
+    const redisStore = new Map();
+    const osClient1 = new LiveAdsbClient({
+      serverless: true,
+      clientId: 'cid',
+      clientSecret: 'csec',
+      upstashUrl: 'https://fake.upstash.io',
+      upstashToken: 'tok'
+    });
+    osClient1.hubFlights.set('400a01', {
+      fetchedAt: Date.now(),
+      flight: { icao24: '400a01', aircraftType: 'B77W', registration: 'G-VIIA' }
+    });
+
+    let openskyApiHits = 0;
+    globalThis.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.includes('auth.opensky-network.org')) {
+        return { ok: true, status: 200, async json() { return { access_token: 'jwt', expires_in: 1800 }; } };
+      }
+      if (s.includes('opensky-network.org/api/states/all')) {
+        openskyApiHits++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              states: [
+                ['400a01', 'BAW117  ', 'United Kingdom', 1700000000, 1700000000, -0.45, 51.47, 10668, false, 240, 270, 0, null, 10700, '1234', false, 0]
+              ]
+            };
+          }
+        };
+      }
+      if (s.startsWith('https://fake.upstash.io')) {
+        if (opts?.method === 'POST') {
+          const [cmd, key, val] = JSON.parse(opts.body);
+          if (cmd === 'SET') redisStore.set(key, val);
+          return { ok: true, status: 200, async json() { return { result: 'OK' }; } };
+        }
+        const key = decodeURIComponent(s.split('/get/')[1]);
+        return { ok: true, status: 200, async json() { return { result: redisStore.get(key) || null }; } };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const first = await osClient1.fetchOpenSky();
+    assert.equal(first.ok, true);
+    assert.equal(first.flights.length, 1);
+    assert.equal(first.flights[0].aircraftType, 'B77W');
+    assert.equal(openskyApiHits, 1);
+    assert.equal(osClient1.pollIntervalMs, 60_000);
+
+    // Cold instance osClient2 reads compact Redis snapshot without calling opensky-network.org!
+    const osClient2 = new LiveAdsbClient({
+      serverless: true,
+      clientId: 'cid',
+      clientSecret: 'csec',
+      upstashUrl: 'https://fake.upstash.io',
+      upstashToken: 'tok'
+    });
+    const second = await osClient2.fetchOpenSky();
+    assert.equal(second.ok, true);
+    assert.equal(second.cached, true);
+    assert.equal(second.flights[0].callsign, 'BAW117');
+    assert.equal(openskyApiHits, 1, 'Expected cold instance to share Redis OpenSky snapshot without another API call');
+  } finally {
+    globalThis.fetch = origFetch;
+    close();
+  }
+});

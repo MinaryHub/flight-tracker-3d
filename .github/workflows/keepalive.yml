@@ -19,15 +19,4 @@ jobs:
             exit 0
           fi
           BASE="${VERCEL_APP_URL%/}"
-          curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 45 "${BASE}/api/cron/harvest?pairs=5" && echo ""
-
-      - name: Ping Render /api/health (if RENDER_APP_URL secret is set)
-        env:
-          RENDER_APP_URL: ${{ secrets.RENDER_APP_URL }}
-        run: |
-          if [ -z "$RENDER_APP_URL" ]; then
-            echo "RENDER_APP_URL secret is not configured; skipping Render ping."
-            exit 0
-          fi
-          BASE="${RENDER_APP_URL%/}"
-          curl -fsS --retry 3 --retry-delay 10 --retry-all-errors --max-time 60 "${BASE}/api/health" && echo ""
+          curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 55 "${BASE}/api/cron/harvest?pairs=8" && echo ""

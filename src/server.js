@@ -266,15 +266,23 @@ export function createRequestHandler(options = {}) {
     }
   }
 
-  async function resolveLiveFlights(params = {}) {
+  async function resolveLiveFlights(params = {}, scheduleBackground = null) {
     await ensureHydrated();
     const provider = params.provider === 'adsbfi' ? 'adsbfi' : 'opensky';
     const lat = Number.isFinite(Number(params.lat)) ? Number(params.lat) : 37.46;
     const lon = Number.isFinite(Number(params.lon)) ? Number(params.lon) : 126.44;
     const distNm = Number.isFinite(Number(params.dist)) ? Number(params.dist) : 250;
     const includeEstimated = Boolean(params.includeEstimated);
+    const focus = Boolean(params.focus);
 
-    const result = await adsbClient.fetchLiveFlights({ provider, lat, lon, distNm });
+    const result = await adsbClient.fetchLiveFlights({
+      provider,
+      lat,
+      lon,
+      distNm,
+      focus,
+      scheduleBackground
+    });
     let combinedFlights = result.flights;
     let estimatedCount = 0;
 
@@ -295,7 +303,17 @@ export function createRequestHandler(options = {}) {
       }
 
       if (serverless) {
-        await persistServerlessState(false);
+        const persistAfterHarvest = async () => {
+          if (adsbClient.inFlightServerlessBatch) {
+            await adsbClient.inFlightServerlessBatch.catch(() => {});
+          }
+          await persistServerlessState(Boolean(result.backgroundScheduled));
+        };
+        if (typeof scheduleBackground === 'function') {
+          scheduleBackground(persistAfterHarvest);
+        } else {
+          persistAfterHarvest().catch(() => {});
+        }
       }
     }
 
@@ -363,22 +381,47 @@ export function createRequestHandler(options = {}) {
     }
   }
 
-  async function getCachedGlobalSnapshot(params) {
+  async function getCachedGlobalSnapshot(params, scheduleBackground = null) {
     const cacheKey = `${params.provider}:${params.includeEstimated ? 1 : 0}`;
     const now = Date.now();
+    const parsedLat = Number(params.lat);
+    const parsedLon = Number(params.lon);
+    const focusBypass = Boolean(
+      params.focus &&
+      typeof adsbClient.needsViewportFetch === 'function' &&
+      Number.isFinite(parsedLat) &&
+      Number.isFinite(parsedLon) &&
+      adsbClient.needsViewportFetch(parsedLat, parsedLon)
+    );
+
     const hit = snapshotCache.get(cacheKey);
-    if (snapshotCacheMs > 0 && hit && now - hit.at < snapshotCacheMs) {
+    if (!focusBypass && snapshotCacheMs > 0 && hit && now - hit.at < snapshotCacheMs) {
       serverStats.snapshotCacheHits++;
+      if (
+        serverless &&
+        typeof scheduleBackground === 'function' &&
+        typeof adsbClient.harvestServerlessBatch === 'function' &&
+        !adsbClient.inFlightServerlessBatch &&
+        Date.now() - (adsbClient.lastServerlessHarvestMs || 0) >= 8_000
+      ) {
+        const latVal = Number.isFinite(parsedLat) ? parsedLat : 37.46;
+        const lonVal = Number.isFinite(parsedLon) ? parsedLon : 126.44;
+        scheduleBackground(async () => {
+          const wantSpecial = Date.now() - (adsbClient.lastSpecialFeedMs || 0) >= 60_000;
+          await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: 3, includeSpecial: wantSpecial });
+          await persistServerlessState(true);
+        });
+      }
       return hit;
     }
 
-    if (inFlightSnapshots.has(cacheKey)) {
+    if (!focusBypass && inFlightSnapshots.has(cacheKey)) {
       serverStats.snapshotCacheHits++;
       return inFlightSnapshots.get(cacheKey);
     }
 
     const work = (async () => {
-      const payload = await resolveLiveFlights(params);
+      const payload = await resolveLiveFlights(params, scheduleBackground);
       const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
       const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
       const entry = { at: Date.now(), payload, jsonBuf, gzipBuf };
@@ -388,16 +431,28 @@ export function createRequestHandler(options = {}) {
       }
       return entry;
     })().finally(() => {
-      inFlightSnapshots.delete(cacheKey);
+      if (!focusBypass) inFlightSnapshots.delete(cacheKey);
     });
 
-    inFlightSnapshots.set(cacheKey, work);
+    if (!focusBypass) inFlightSnapshots.set(cacheKey, work);
     return work;
   }
 
   const sseClients = new Set();
 
-  async function handler(req, res) {
+  async function handler(req, res, ctx = {}) {
+    const scheduleBackground = (work) => {
+      try {
+        const p = Promise.resolve(typeof work === 'function' ? work() : work).catch(() => {});
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(p);
+        }
+        return p;
+      } catch {
+        return Promise.resolve();
+      }
+    };
+
     try {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, CORS_HEADERS);
@@ -438,9 +493,22 @@ export function createRequestHandler(options = {}) {
 
       if (pathname === '/api/cron/harvest') {
         await ensureHydrated();
-        const pairs = Math.max(1, Math.min(8, Number(reqUrl.searchParams.get('pairs') || 5)));
+        const pairs = Math.max(1, Math.min(10, Number(reqUrl.searchParams.get('pairs') || 6)));
+        let openSkyRefreshed = false;
         let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0 };
-        if (typeof adsbClient.harvestServerlessBatch === 'function') {
+
+        const hasOpenSkyAuth = Boolean((adsbClient.clientId && adsbClient.clientSecret) || (adsbClient.username && adsbClient.password));
+        if (hasOpenSkyAuth && typeof adsbClient.fetchOpenSky === 'function') {
+          const osRes = await adsbClient.fetchOpenSky();
+          if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
+            openSkyRefreshed = true;
+            oceanicEstimator.observeLiveFlights(osRes.flights);
+            harvestResult.totalHarvested = osRes.flights.length;
+            harvestResult.hubCount = osRes.flights.length;
+          }
+        }
+
+        if (!openSkyRefreshed && typeof adsbClient.harvestServerlessBatch === 'function') {
           harvestResult = await adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true });
         }
         let routesResolved = 0;
@@ -451,6 +519,7 @@ export function createRequestHandler(options = {}) {
         return sendJson(req, res, 200, {
           ok: true,
           runtime: serverless ? 'vercel-serverless' : 'node-server',
+          openSkyRefreshed,
           ...harvestResult,
           routesResolved,
           oceanicAnchors: oceanicEstimator.getStats().trackedAnchors,
@@ -489,14 +558,16 @@ export function createRequestHandler(options = {}) {
         const q = reqUrl.searchParams.get('q') || '';
         const estParam = reqUrl.searchParams.get('estimated');
         const includeEstimated = estParam === '1' || estParam === 'true';
+        const focusParam = reqUrl.searchParams.get('focus');
+        const focus = focusParam === '1' || focusParam === 'true';
 
         // Fast path: pre-serialized + pre-gzipped global snapshot shared across all concurrent visitors!
         if (!q && provider !== 'adsbfi') {
-          const entry = await getCachedGlobalSnapshot({ provider, lat, lon, dist, includeEstimated });
+          const entry = await getCachedGlobalSnapshot({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
           return sendPreEncoded(req, res, 200, entry);
         }
 
-        const payload = await resolveLiveFlights({ provider, lat, lon, dist, includeEstimated });
+        const payload = await resolveLiveFlights({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
         const filtered = filterFlights(payload.flights, q);
         return sendJson(req, res, 200, {
           ...payload,

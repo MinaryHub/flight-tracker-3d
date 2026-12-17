@@ -6,6 +6,7 @@ import { t, getLang, setLang, applyDomTranslations, formatDurationI18n, formatAg
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const DEFAULT_REMOTE_API_BASE = 'https://flight-tracker-3d-psi.vercel.app';
+const CLIENT_SNAPSHOT_KEY = 'aeroglobe_last_snapshot_v1';
 const EMERGENCY_SQUAWK_CODES = new Set(['7700', '7600', '7500']);
 const liveClient = new LiveBrowserAdsbClient();
 const urlParams = new URLSearchParams(window.location.search);
@@ -97,6 +98,8 @@ const themeToggleBtn = document.getElementById('theme-toggle-btn');
 
 let cameraFetchTimer = null;
 let payloadTickCount = 0;
+let flightsRequestSeq = 0;
+let lastClientSnapshotSaveMs = 0;
 
 function readInitialTheme() {
   try {
@@ -129,7 +132,7 @@ const globe = new Globe3D(canvas, {
   onCameraSettled: () => {
     if (!state.backendAvailable) return;
     clearTimeout(cameraFetchTimer);
-    cameraFetchTimer = setTimeout(() => fetchBackendOnce(), 400);
+    cameraFetchTimer = setTimeout(() => fetchBackendOnce({ focus: true }), 250);
   },
   onSelectFlight: (flight) => {
     if (flight) {
@@ -1162,6 +1165,57 @@ function pruneClientCaches(activeFlights) {
   }
 }
 
+function saveClientSnapshot(payload) {
+  if (!payload || !payload.ok || !Array.isArray(payload.flights) || payload.flights.length === 0) return;
+  const now = Date.now();
+  if (now - lastClientSnapshotSaveMs < 15_000) return;
+  lastClientSnapshotSaveMs = now;
+  try {
+    const liveOnly = payload.flights.filter((f) => f && !f.estimated);
+    const pool = liveOnly.length >= 200 ? liveOnly : payload.flights;
+    const subset = pool.slice(0, 1500).map((f) => {
+      const compact = {};
+      for (const [k, v] of Object.entries(f)) {
+        if (v !== null && v !== undefined && v !== false) compact[k] = v;
+      }
+      return compact;
+    });
+    window.localStorage?.setItem(CLIENT_SNAPSHOT_KEY, JSON.stringify({
+      savedAt: now,
+      activeSource: payload.activeSource || 'adsb-global',
+      flights: subset
+    }));
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
+function restoreClientSnapshot() {
+  try {
+    const raw = window.localStorage?.getItem(CLIENT_SNAPSHOT_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.flights) || parsed.flights.length === 0 || typeof parsed.savedAt !== 'number') {
+      return false;
+    }
+    const ageSec = (Date.now() - parsed.savedAt) / 1000;
+    if (ageSec < 0 || ageSec >= 300) return false;
+
+    const dtClamp = Math.min(45, ageSec);
+    const moved = parsed.flights.map((f) => extrapolateLiveFlight(f, dtClamp));
+    state.activeSource = parsed.activeSource || 'adsb-global';
+    state.rawFlights = moved;
+    state.lastSyncMs = performance.now();
+    state.lastUpdatedAt = parsed.savedAt;
+    statusDotEl.className = 'status-dot warn';
+    sourceLabelEl.textContent = t('srcLoading');
+    applySearchFilter();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function handleLivePayload(payload) {
   if (!payload || payload.skipped) return;
 
@@ -1178,6 +1232,7 @@ function handleLivePayload(payload) {
     if (++payloadTickCount % 20 === 0 || state.renderedPos.size > 8000) {
       pruneClientCaches(incoming);
     }
+    saveClientSnapshot(payload);
 
     statusDotEl.className = 'status-dot';
     sourceLabelEl.textContent = formatSourceTitle(state.activeSource, payload.scanProgress);
@@ -1231,6 +1286,7 @@ function stopConnections() {
     state.eventSource = null;
   }
   if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
     clearInterval(state.pollTimer);
     state.pollTimer = null;
   }
@@ -1285,7 +1341,8 @@ function startBackendReconnectLoop(immediate = false) {
   state.backendReconnectTimer = setTimeout(runBackendWakeProbe, immediate ? 0 : 4000);
 }
 
-async function fetchBackendOnce() {
+async function fetchBackendOnce({ focus = false, isBootstrap = false } = {}) {
+  const reqSeq = ++flightsRequestSeq;
   const lat = Number(globe.targetLat.toFixed(3));
   const lon = Number(((((globe.targetLon + 180) % 360) + 360) % 360 - 180).toFixed(3));
   const qs = new URLSearchParams({
@@ -1294,29 +1351,46 @@ async function fetchBackendOnce() {
     lon: String(lon),
     estimated: state.showEstimated ? '1' : '0'
   });
+  if (focus) qs.set('focus', '1');
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15000);
+  const timer = setTimeout(() => controller.abort(), isBootstrap ? 8000 : 15000);
   try {
     const res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), {
       cache: 'no-store',
       signal: controller.signal
     });
     if (!res.ok) {
+      if (isBootstrap) return { ok: false, status: res.status };
+      if (reqSeq < flightsRequestSeq) return { ok: false, stale: true };
       if (res.status === 502 || res.status === 503 || res.status === 504) {
         handleLivePayload({ ok: false, waking: true, error: t('noticeWakingBackend') });
-        return;
+        return { ok: false, status: res.status };
       }
       handleLivePayload({ ok: false, error: t('errBackendHttp', { status: res.status }) });
-      return;
+      return { ok: false, status: res.status };
+    }
+    const ct = res.headers?.get?.('content-type') || '';
+    if (!ct.includes('application/json')) {
+      return { ok: false, status: res.status };
     }
     const payload = await res.json();
-    handleLivePayload(payload);
+    if (!payload || typeof payload.ok !== 'boolean') {
+      return { ok: false, status: res.status };
+    }
+    if (reqSeq >= flightsRequestSeq || isBootstrap) {
+      handleLivePayload(payload);
+    }
+    return { ok: true, payload };
   } catch (err) {
+    if (isBootstrap) return { ok: false, status: 0, error: err };
+    if (reqSeq < flightsRequestSeq) return { ok: false, stale: true };
     if (err?.name === 'AbortError') {
       handleLivePayload({ ok: false, waking: true, error: t('noticeWakingBackend') });
-      return;
+      return { ok: false, aborted: true };
     }
     handleLivePayload({ ok: false, error: t('errNetwork', { msg: err?.message || 'network' }) });
+    return { ok: false, error: err };
   } finally {
     clearTimeout(timer);
   }
@@ -1334,30 +1408,42 @@ async function fetchDirectOnce(force = false) {
   handleLivePayload(payload);
 }
 
+function getAdaptivePollIntervalMs() {
+  if (document.hidden) return 15_000;
+  const sp = state.lastScanProgress;
+  if (state.activeSource === 'adsb-global' && sp && sp.completed < sp.total) {
+    return 4_000;
+  }
+  return 6_000;
+}
+
+function startBackendPolling(fetchImmediately = true) {
+  stopConnections();
+  stopBackendReconnect();
+  if (fetchImmediately) {
+    statusDotEl.className = 'status-dot warn';
+    sourceLabelEl.textContent = t('srcLoading');
+    fetchBackendOnce({ focus: true });
+  }
+  const scheduleNext = () => {
+    state.pollTimer = setTimeout(async () => {
+      if (!state.backendAvailable) return;
+      await fetchBackendOnce();
+      if (state.backendAvailable) scheduleNext();
+    }, getAdaptivePollIntervalMs());
+  };
+  scheduleNext();
+}
+
 function connectLiveFeed(force = false) {
   stopConnections();
 
   if (state.backendAvailable) {
-    stopBackendReconnect();
-    statusDotEl.className = 'status-dot warn';
-    sourceLabelEl.textContent = t('srcLoading');
-    // Reliable JSON polling (6s when active, throttled to 15s when browser tab is hidden)
-    let hiddenTicks = 0;
-    fetchBackendOnce();
-    state.pollTimer = setInterval(() => {
-      if (document.hidden) {
-        hiddenTicks++;
-        if (hiddenTicks < 3) return;
-        hiddenTicks = 0;
-      } else {
-        hiddenTicks = 0;
-      }
-      fetchBackendOnce();
-    }, 6000);
+    startBackendPolling(true);
     return;
   }
 
-  // Configured live backend (Render) is waking from cold start -> keep retrying automatically
+  // Configured live backend (Vercel / Render) is waking from cold start -> keep retrying automatically
   // instead of permanently trapping the session in browser-direct OpenSky mode.
   if (state.backendWaking) {
     startBackendReconnectLoop(force);
@@ -1541,9 +1627,9 @@ function bindUI() {
       globe.setFollowSelected(false);
       globe.flyTo(Number(btn.dataset.lat), Number(btn.dataset.lon), Number(btn.dataset.zoom));
       if (state.backendAvailable) {
-        setTimeout(() => fetchBackendOnce(), 150);
+        setTimeout(() => fetchBackendOnce({ focus: true }), 120);
       } else if (state.provider === 'adsbfi' || state.activeSource === 'adsbfi') {
-        setTimeout(() => connectLiveFeed(true), 150);
+        setTimeout(() => connectLiveFeed(true), 120);
       }
     });
   });
@@ -1771,15 +1857,47 @@ async function init() {
   setInterval(updateClock, 1000);
   requestAnimationFrame(animate);
 
+  // Instant first paint: static airports + dead-reckoned recent snapshot (0ms wait)
+  globe.setAirports(STATIC_AIRPORTS);
+  restoreClientSnapshot();
+
   // Register lightweight PWA Service Worker for static assets & world-geo.json caching
   if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  // Load 50m high-detail coastlines, country borders & lakes in parallel with backend detection
+  // Load 50m high-detail coastlines, country borders & lakes in parallel with live flights
   loadDetailedGeo();
+
+  const apiOverride = (urlParams.get('api') || '').trim();
+  const disabledRemote = apiOverride === 'none' || apiOverride === 'off' || apiOverride === 'false';
+  if (disabledRemote) {
+    state.backendAvailable = await detectBackend();
+    await loadAirports();
+    connectLiveFeed(!state.backendWaking);
+    return;
+  }
+
+  // Optimistic zero-waterfall boot: fire /api/flights at t=0ms instead of blocking on /api/health -> /api/airports
+  state.apiBase = apiOverride
+    ? apiOverride.replace(/\/$/, '')
+    : (window.location.hostname.endsWith('github.io') ? DEFAULT_REMOTE_API_BASE.replace(/\/$/, '') : '');
+  statusDotEl.className = 'status-dot warn';
+  sourceLabelEl.textContent = t('srcLoading');
+
+  const boot = await fetchBackendOnce({ focus: true, isBootstrap: true });
+  if (boot.ok) {
+    state.backendAvailable = true;
+    state.backendWaking = false;
+    state.backendWakeAttempts = 0;
+    loadAirports(); // Non-blocking enrichment of 66 hub coordinates
+    startBackendPolling(false);
+    return;
+  }
+
+  // Fallback to full cold-start / static host detection if bootstrap probe failed
   state.backendAvailable = await detectBackend();
-  await loadAirports();
+  loadAirports();
   connectLiveFeed(!state.backendWaking);
 }
 

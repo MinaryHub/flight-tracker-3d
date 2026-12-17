@@ -9,137 +9,165 @@ const ADSBFI_V2_BASE_URL = 'https://opendata.adsb.fi/api/v2';
 const ADSBLOL_BASE_URL = 'https://api.adsb.lol/v2';
 const FLYITALY_GLOBAL_URL = 'https://api.flyitalyadsb.com/v2/lat/0/lon/0/dist/20040';
 const UPSTASH_WARMSTART_KEY = 'aeroglobe:live_warmstart:v1';
-const MAX_WARMSTART_FLIGHTS = 3000;
+const UPSTASH_OPENSKY_KEY = 'aeroglobe:opensky_global:v1';
+const MAX_WARMSTART_FLIGHTS = 4500;
 
-const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/knoxxr/flight-tracker-3d)';
+const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/MinaryHub/flight-tracker-3d)';
 
-// 96-cell seamless global grid (~463km / 250NM radius overlapping circles) covering:
-// - All continents including inland/secondary cities
-// - Oceanic island & coastal corridors (North Atlantic, Caribbean, North/South Pacific, Indian Ocean, Mediterranean)
-export const GLOBAL_LIVE_HUBS = [
-  // East Asia (Korea, Japan, China, Taiwan)
-  { id: 'KR-N', name: 'Seoul/Incheon', lat: 37.5, lon: 126.9 },
-  { id: 'KR-S', name: 'Busan/Jeju', lat: 34.3, lon: 127.8 },
-  { id: 'JP-E', name: 'Tokyo/Kanto', lat: 35.7, lon: 139.8 },
-  { id: 'JP-W', name: 'Osaka/Fukuoka', lat: 34.4, lon: 133.5 },
-  { id: 'JP-N', name: 'Sapporo/Hokkaido', lat: 43.0, lon: 141.5 },
-  { id: 'JP-S', name: 'Okinawa/Ryukyu', lat: 26.2, lon: 127.7 },
-  { id: 'CN-N', name: 'Beijing/Tianjin', lat: 39.9, lon: 116.4 },
-  { id: 'CN-NE', name: 'Shenyang/Harbin', lat: 43.8, lon: 125.3 },
-  { id: 'CN-E', name: 'Shanghai/Nanjing', lat: 31.2, lon: 121.5 },
-  { id: 'CN-C', name: 'Wuhan/Zhengzhou', lat: 32.0, lon: 114.0 },
-  { id: 'CN-W', name: 'Chengdu/Chongqing', lat: 30.6, lon: 104.1 },
-  { id: 'CN-S', name: 'Guangzhou/HongKong', lat: 22.8, lon: 113.6 },
-  { id: 'CN-NW', name: 'Xian/Lanzhou', lat: 35.0, lon: 107.0 },
-  { id: 'TW', name: 'Taipei/Taiwan', lat: 24.5, lon: 121.0 },
+// 103-cell seamless global grid (~463km / 250NM radius overlapping circles) grouped by continent/corridor.
+// Interleaved round-robin so even partial/early serverless batches immediately cover all continents.
+const HUB_REGION_GROUPS = {
+  eastAsia: [
+    { id: 'KR-N', name: 'Seoul/Incheon', lat: 37.5, lon: 126.9 },
+    { id: 'JP-E', name: 'Tokyo/Kanto', lat: 35.7, lon: 139.8 },
+    { id: 'CN-E', name: 'Shanghai/Nanjing', lat: 31.2, lon: 121.5 },
+    { id: 'CN-N', name: 'Beijing/Tianjin', lat: 39.9, lon: 116.4 },
+    { id: 'CN-S', name: 'Guangzhou/HongKong', lat: 22.8, lon: 113.6 },
+    { id: 'TW', name: 'Taipei/Taiwan', lat: 24.5, lon: 121.0 },
+    { id: 'JP-W', name: 'Osaka/Fukuoka', lat: 34.4, lon: 133.5 },
+    { id: 'KR-S', name: 'Busan/Jeju', lat: 34.3, lon: 127.8 },
+    { id: 'CN-C', name: 'Wuhan/Zhengzhou', lat: 32.0, lon: 114.0 },
+    { id: 'CN-W', name: 'Chengdu/Chongqing', lat: 30.6, lon: 104.1 },
+    { id: 'JP-N', name: 'Sapporo/Hokkaido', lat: 43.0, lon: 141.5 },
+    { id: 'JP-S', name: 'Okinawa/Ryukyu', lat: 26.2, lon: 127.7 },
+    { id: 'CN-NE', name: 'Shenyang/Harbin', lat: 43.8, lon: 125.3 },
+    { id: 'CN-NW', name: 'Xian/Lanzhou', lat: 35.0, lon: 107.0 }
+  ],
+  europe: [
+    { id: 'UK-S', name: 'London/South UK', lat: 51.5, lon: -0.5 },
+    { id: 'DE-W', name: 'Frankfurt/Amsterdam', lat: 50.8, lon: 7.2 },
+    { id: 'FR-N', name: 'Paris/Benelux', lat: 49.5, lon: 3.0 },
+    { id: 'ES-C', name: 'Madrid/Portugal', lat: 40.2, lon: -4.5 },
+    { id: 'IT-N', name: 'Milan/Venice', lat: 45.4, lon: 10.5 },
+    { id: 'TR-W', name: 'Istanbul/Ankara', lat: 40.8, lon: 30.0 },
+    { id: 'DE-S', name: 'Munich/Zurich/Vienna', lat: 47.8, lon: 11.5 },
+    { id: 'UK-N', name: 'Manchester/Scotland', lat: 55.2, lon: -3.2 },
+    { id: 'PL', name: 'Warsaw/Prague', lat: 51.5, lon: 19.5 },
+    { id: 'GR', name: 'Athens/Aegean', lat: 38.0, lon: 23.8 },
+    { id: 'IT-S', name: 'Rome/Naples/Sicily', lat: 40.5, lon: 14.5 },
+    { id: 'SE', name: 'Stockholm/Gothenburg', lat: 59.3, lon: 17.8 },
+    { id: 'ES-E', name: 'Barcelona/Balearics', lat: 40.8, lon: 2.2 },
+    { id: 'FR-S', name: 'Lyon/Marseille', lat: 44.5, lon: 4.5 },
+    { id: 'DE-N', name: 'Berlin/Hamburg', lat: 53.0, lon: 12.0 },
+    { id: 'NO', name: 'Oslo/Bergen', lat: 60.2, lon: 9.0 },
+    { id: 'FI', name: 'Helsinki/Baltics', lat: 60.3, lon: 25.0 },
+    { id: 'IE', name: 'Dublin/Ireland', lat: 53.3, lon: -7.5 },
+    { id: 'RO', name: 'Bucharest/Budapest', lat: 45.8, lon: 23.0 },
+    { id: 'TR-E', name: 'Antalya/Cyprus', lat: 36.2, lon: 34.0 },
+    { id: 'ES-S', name: 'Canary Islands', lat: 28.1, lon: -15.4 }
+  ],
+  northAmerica: [
+    { id: 'US-NE', name: 'New York/Boston', lat: 41.2, lon: -73.0 },
+    { id: 'US-SOCAL', name: 'Los Angeles/San Diego', lat: 33.9, lon: -118.2 },
+    { id: 'US-GL', name: 'Chicago/Detroit', lat: 42.0, lon: -86.5 },
+    { id: 'US-TXN', name: 'Dallas/Oklahoma', lat: 33.2, lon: -97.0 },
+    { id: 'US-FL', name: 'Miami/Orlando', lat: 27.0, lon: -81.0 },
+    { id: 'US-SE', name: 'Atlanta/Nashville', lat: 34.0, lon: -84.5 },
+    { id: 'US-CO', name: 'Denver/Rockies', lat: 39.8, lon: -105.0 },
+    { id: 'US-NOCAL', name: 'San Francisco/Reno', lat: 38.0, lon: -122.0 },
+    { id: 'CA-E', name: 'Toronto/Montreal', lat: 44.5, lon: -77.0 },
+    { id: 'US-MA', name: 'Washington/Charlotte', lat: 37.2, lon: -78.5 },
+    { id: 'US-NW', name: 'Seattle/Portland', lat: 46.8, lon: -122.3 },
+    { id: 'US-AZ', name: 'Phoenix/Las Vegas', lat: 34.5, lon: -112.8 },
+    { id: 'MX-C', name: 'Mexico City/Guadalajara', lat: 19.6, lon: -99.5 },
+    { id: 'US-TXS', name: 'Houston/New Orleans', lat: 29.8, lon: -94.5 },
+    { id: 'CA-W', name: 'Vancouver/Calgary', lat: 50.5, lon: -118.5 },
+    { id: 'US-MN', name: 'Minneapolis/North Plains', lat: 45.0, lon: -94.0 },
+    { id: 'US-MW', name: 'Kansas City/St Louis', lat: 38.8, lon: -93.0 },
+    { id: 'US-UT', name: 'Salt Lake/Idaho', lat: 41.5, lon: -112.0 },
+    { id: 'CA-C', name: 'Winnipeg/Central CA', lat: 49.9, lon: -97.2 },
+    { id: 'US-AK', name: 'Anchorage/Alaska', lat: 61.2, lon: -150.0 },
+    { id: 'MX-E', name: 'Cancun/Yucatan', lat: 21.0, lon: -87.0 },
+    { id: 'CAR-E', name: 'Puerto Rico/Caribbean', lat: 18.4, lon: -66.0 },
+    { id: 'CAR-W', name: 'Panama/Costa Rica', lat: 9.5, lon: -81.0 }
+  ],
+  seSouthAsia: [
+    { id: 'SEA-MY', name: 'Singapore/Kuala Lumpur', lat: 2.2, lon: 103.0 },
+    { id: 'IN-N', name: 'Delhi/North India', lat: 28.5, lon: 77.2 },
+    { id: 'SEA-TH', name: 'Bangkok/Myanmar', lat: 14.0, lon: 100.5 },
+    { id: 'IN-W', name: 'Mumbai/Ahmedabad', lat: 19.8, lon: 73.0 },
+    { id: 'SEA-VN', name: 'Hanoi/Ho Chi Minh', lat: 14.5, lon: 107.0 },
+    { id: 'SEA-PH', name: 'Manila/Cebu', lat: 13.0, lon: 122.0 },
+    { id: 'IN-S', name: 'Bengaluru/Chennai/SriLanka', lat: 12.5, lon: 78.5 },
+    { id: 'SEA-IDW', name: 'Jakarta/Java', lat: -6.5, lon: 108.0 },
+    { id: 'IN-E', name: 'Kolkata/Dhaka', lat: 22.8, lon: 88.5 },
+    { id: 'SEA-IDE', name: 'Bali/Sulawesi', lat: -7.5, lon: 116.0 },
+    { id: 'PK', name: 'Karachi/Lahore', lat: 28.0, lon: 70.0 }
+  ],
+  middleEast: [
+    { id: 'ME-AE', name: 'Dubai/Doha/Muscat', lat: 25.0, lon: 54.5 },
+    { id: 'ME-SA', name: 'Riyadh/Jeddah', lat: 24.0, lon: 44.0 },
+    { id: 'ME-IL', name: 'Cairo/Amman/Levant', lat: 30.5, lon: 33.5 }
+  ],
+  oceania: [
+    { id: 'AU-SYD', name: 'Sydney/Brisbane', lat: -31.0, lon: 151.5 },
+    { id: 'AU-MEL', name: 'Melbourne/Adelaide', lat: -37.2, lon: 143.0 },
+    { id: 'NZ', name: 'Auckland/Wellington', lat: -38.5, lon: 175.0 },
+    { id: 'AU-PER', name: 'Perth/West Australia', lat: -31.9, lon: 116.0 },
+    { id: 'AU-DRW', name: 'Darwin/Timor Sea Gateway', lat: -12.4, lon: 130.9 }
+  ],
+  southAmerica: [
+    { id: 'SA-BR1', name: 'Sao Paulo/Rio', lat: -23.2, lon: -45.5 },
+    { id: 'SA-CO', name: 'Bogota/Medellin', lat: 5.0, lon: -74.5 },
+    { id: 'SA-AR', name: 'Buenos Aires/Montevideo', lat: -34.6, lon: -58.4 },
+    { id: 'SA-PE', name: 'Lima/Quito', lat: -10.0, lon: -77.5 },
+    { id: 'SA-CL', name: 'Santiago/Chile', lat: -33.4, lon: -70.7 },
+    { id: 'SA-BR2', name: 'Brasilia/Salvador', lat: -15.0, lon: -44.0 }
+  ],
+  africa: [
+    { id: 'AF-ZA1', name: 'Johannesburg/Pretoria', lat: -26.1, lon: 28.2 },
+    { id: 'AF-MA', name: 'Casablanca/Algiers', lat: 34.5, lon: -3.0 },
+    { id: 'AF-ET', name: 'Addis Ababa/Nairobi', lat: 4.0, lon: 37.8 },
+    { id: 'AF-NG', name: 'Lagos/West Africa', lat: 6.5, lon: 3.4 },
+    { id: 'AF-ZA2', name: 'Cape Town', lat: -33.9, lon: 18.6 }
+  ],
+  oceanic: [
+    { id: 'PAC-HI', name: 'Honolulu/Hawaii', lat: 21.3, lon: -157.9 },
+    { id: 'ATL-IS', name: 'Reykjavik/Iceland', lat: 64.0, lon: -22.6 },
+    { id: 'PAC-GU', name: 'Guam/Micronesia', lat: 13.5, lon: 144.8 },
+    { id: 'ATL-AZ', name: 'Azores/Mid-Atlantic', lat: 38.5, lon: -28.0 },
+    { id: 'IO-MV', name: 'Maldives/Indian Ocean', lat: 4.2, lon: 73.5 },
+    { id: 'PAC-CA-W', name: 'California Oceanic Gateway', lat: 35.5, lon: -124.5 },
+    { id: 'ATL-NL', name: 'Newfoundland/Gander', lat: 48.9, lon: -54.6 },
+    { id: 'PAC-JP-E', name: 'East Hokkaido/Kurile Gateway', lat: 43.5, lon: 146.0 },
+    { id: 'ATL-BM', name: 'Bermuda/W-Atlantic', lat: 32.3, lon: -64.8 },
+    { id: 'PAC-AK-W', name: 'Aleutians/Bering Gateway', lat: 53.9, lon: -166.5 },
+    { id: 'ATL-GL', name: 'Greenland/Nuuk', lat: 64.2, lon: -51.7 },
+    { id: 'IO-MU', name: 'Mauritius/Reunion', lat: -20.3, lon: 57.5 },
+    { id: 'ATL-CV', name: 'Cape Verde/South Atlantic Gateway', lat: 16.7, lon: -22.9 },
+    { id: 'PAC-FJ', name: 'Fiji/South Pacific', lat: -17.8, lon: 177.5 },
+    { id: 'PAC-PF', name: 'Tahiti/French Polynesia', lat: -17.5, lon: -149.6 }
+  ]
+};
 
-  // Europe (Full Continental + Nordics + Mediterranean + Islands)
-  { id: 'UK-S', name: 'London/South UK', lat: 51.5, lon: -0.5 },
-  { id: 'UK-N', name: 'Manchester/Scotland', lat: 55.2, lon: -3.2 },
-  { id: 'IE', name: 'Dublin/Ireland', lat: 53.3, lon: -7.5 },
-  { id: 'FR-N', name: 'Paris/Benelux', lat: 49.5, lon: 3.0 },
-  { id: 'FR-S', name: 'Lyon/Marseille', lat: 44.5, lon: 4.5 },
-  { id: 'ES-C', name: 'Madrid/Portugal', lat: 40.2, lon: -4.5 },
-  { id: 'ES-E', name: 'Barcelona/Balearics', lat: 40.8, lon: 2.2 },
-  { id: 'ES-S', name: 'Canary Islands', lat: 28.1, lon: -15.4 },
-  { id: 'DE-W', name: 'Frankfurt/Amsterdam', lat: 50.8, lon: 7.2 },
-  { id: 'DE-N', name: 'Berlin/Hamburg', lat: 53.0, lon: 12.0 },
-  { id: 'DE-S', name: 'Munich/Zurich/Vienna', lat: 47.8, lon: 11.5 },
-  { id: 'IT-N', name: 'Milan/Venice', lat: 45.4, lon: 10.5 },
-  { id: 'IT-S', name: 'Rome/Naples/Sicily', lat: 40.5, lon: 14.5 },
-  { id: 'NO', name: 'Oslo/Bergen', lat: 60.2, lon: 9.0 },
-  { id: 'SE', name: 'Stockholm/Gothenburg', lat: 59.3, lon: 17.8 },
-  { id: 'FI', name: 'Helsinki/Baltics', lat: 60.3, lon: 25.0 },
-  { id: 'PL', name: 'Warsaw/Prague', lat: 51.5, lon: 19.5 },
-  { id: 'RO', name: 'Bucharest/Budapest', lat: 45.8, lon: 23.0 },
-  { id: 'GR', name: 'Athens/Aegean', lat: 38.0, lon: 23.8 },
-  { id: 'TR-W', name: 'Istanbul/Ankara', lat: 40.8, lon: 30.0 },
-  { id: 'TR-E', name: 'Antalya/Cyprus', lat: 36.2, lon: 34.0 },
+export function buildInterleavedGlobalHubs(groups) {
+  const keys = Object.keys(groups);
+  const cursors = Object.fromEntries(keys.map((k) => [k, 0]));
+  const total = keys.reduce((sum, k) => sum + groups[k].length, 0);
+  const cycle = [
+    'eastAsia', 'europe', 'northAmerica', 'seSouthAsia',
+    'eastAsia', 'europe', 'northAmerica', 'middleEast',
+    'eastAsia', 'europe', 'northAmerica', 'oceania',
+    'eastAsia', 'europe', 'northAmerica', 'southAmerica',
+    'eastAsia', 'europe', 'northAmerica', 'africa',
+    'eastAsia', 'europe', 'northAmerica', 'oceanic'
+  ];
+  const out = [];
+  let idx = 0;
+  let guard = 0;
+  while (out.length < total && guard < total * cycle.length * 2) {
+    const k = cycle[idx % cycle.length];
+    idx++;
+    guard++;
+    const list = groups[k];
+    if (list && cursors[k] < list.length) {
+      out.push(list[cursors[k]++]);
+    }
+  }
+  return out;
+}
 
-  // North Atlantic Oceanic Corridors
-  { id: 'ATL-IS', name: 'Reykjavik/Iceland', lat: 64.0, lon: -22.6 },
-  { id: 'ATL-AZ', name: 'Azores/Mid-Atlantic', lat: 38.5, lon: -28.0 },
-  { id: 'ATL-GL', name: 'Greenland/Nuuk', lat: 64.2, lon: -51.7 },
-  { id: 'ATL-NL', name: 'Newfoundland/Gander', lat: 48.9, lon: -54.6 },
-  { id: 'ATL-BM', name: 'Bermuda/W-Atlantic', lat: 32.3, lon: -64.8 },
-
-  // North America (Full Continental USA, Canada, Mexico, Caribbean)
-  { id: 'US-NE', name: 'New York/Boston', lat: 41.2, lon: -73.0 },
-  { id: 'US-MA', name: 'Washington/Charlotte', lat: 37.2, lon: -78.5 },
-  { id: 'US-SE', name: 'Atlanta/Nashville', lat: 34.0, lon: -84.5 },
-  { id: 'US-FL', name: 'Miami/Orlando', lat: 27.0, lon: -81.0 },
-  { id: 'US-GL', name: 'Chicago/Detroit', lat: 42.0, lon: -86.5 },
-  { id: 'US-MN', name: 'Minneapolis/North Plains', lat: 45.0, lon: -94.0 },
-  { id: 'US-MW', name: 'Kansas City/St Louis', lat: 38.8, lon: -93.0 },
-  { id: 'US-TXN', name: 'Dallas/Oklahoma', lat: 33.2, lon: -97.0 },
-  { id: 'US-TXS', name: 'Houston/New Orleans', lat: 29.8, lon: -94.5 },
-  { id: 'US-CO', name: 'Denver/Rockies', lat: 39.8, lon: -105.0 },
-  { id: 'US-AZ', name: 'Phoenix/Las Vegas', lat: 34.5, lon: -112.8 },
-  { id: 'US-UT', name: 'Salt Lake/Idaho', lat: 41.5, lon: -112.0 },
-  { id: 'US-SOCAL', name: 'Los Angeles/San Diego', lat: 33.9, lon: -118.2 },
-  { id: 'US-NOCAL', name: 'San Francisco/Reno', lat: 38.0, lon: -122.0 },
-  { id: 'US-NW', name: 'Seattle/Portland', lat: 46.8, lon: -122.3 },
-  { id: 'CA-E', name: 'Toronto/Montreal', lat: 44.5, lon: -77.0 },
-  { id: 'CA-W', name: 'Vancouver/Calgary', lat: 50.5, lon: -118.5 },
-  { id: 'CA-C', name: 'Winnipeg/Central CA', lat: 49.9, lon: -97.2 },
-  { id: 'US-AK', name: 'Anchorage/Alaska', lat: 61.2, lon: -150.0 },
-  { id: 'MX-C', name: 'Mexico City/Guadalajara', lat: 19.6, lon: -99.5 },
-  { id: 'MX-E', name: 'Cancun/Yucatan', lat: 21.0, lon: -87.0 },
-  { id: 'CAR-E', name: 'Puerto Rico/Caribbean', lat: 18.4, lon: -66.0 },
-  { id: 'CAR-W', name: 'Panama/Costa Rica', lat: 9.5, lon: -81.0 },
-
-  // Pacific Ocean Corridors & Coastal Gateways
-  { id: 'PAC-HI', name: 'Honolulu/Hawaii', lat: 21.3, lon: -157.9 },
-  { id: 'PAC-GU', name: 'Guam/Micronesia', lat: 13.5, lon: 144.8 },
-  { id: 'PAC-FJ', name: 'Fiji/South Pacific', lat: -17.8, lon: 177.5 },
-  { id: 'PAC-PF', name: 'Tahiti/French Polynesia', lat: -17.5, lon: -149.6 },
-  { id: 'PAC-JP-E', name: 'East Hokkaido/Kurile Gateway', lat: 43.5, lon: 146.0 },
-  { id: 'PAC-AK-W', name: 'Aleutians/Bering Gateway', lat: 53.9, lon: -166.5 },
-  { id: 'PAC-CA-W', name: 'California Oceanic Gateway', lat: 35.5, lon: -124.5 },
-
-  // Southeast & South Asia
-  { id: 'SEA-VN', name: 'Hanoi/Ho Chi Minh', lat: 14.5, lon: 107.0 },
-  { id: 'SEA-TH', name: 'Bangkok/Myanmar', lat: 14.0, lon: 100.5 },
-  { id: 'SEA-PH', name: 'Manila/Cebu', lat: 13.0, lon: 122.0 },
-  { id: 'SEA-MY', name: 'Singapore/Kuala Lumpur', lat: 2.2, lon: 103.0 },
-  { id: 'SEA-IDW', name: 'Jakarta/Java', lat: -6.5, lon: 108.0 },
-  { id: 'SEA-IDE', name: 'Bali/Sulawesi', lat: -7.5, lon: 116.0 },
-  { id: 'IN-N', name: 'Delhi/North India', lat: 28.5, lon: 77.2 },
-  { id: 'IN-W', name: 'Mumbai/Ahmedabad', lat: 19.8, lon: 73.0 },
-  { id: 'IN-S', name: 'Bengaluru/Chennai/SriLanka', lat: 12.5, lon: 78.5 },
-  { id: 'IN-E', name: 'Kolkata/Dhaka', lat: 22.8, lon: 88.5 },
-  { id: 'PK', name: 'Karachi/Lahore', lat: 28.0, lon: 70.0 },
-
-  // Middle East & Indian Ocean
-  { id: 'ME-AE', name: 'Dubai/Doha/Muscat', lat: 25.0, lon: 54.5 },
-  { id: 'ME-SA', name: 'Riyadh/Jeddah', lat: 24.0, lon: 44.0 },
-  { id: 'ME-IL', name: 'Cairo/Amman/Levant', lat: 30.5, lon: 33.5 },
-  { id: 'IO-MV', name: 'Maldives/Indian Ocean', lat: 4.2, lon: 73.5 },
-  { id: 'IO-MU', name: 'Mauritius/Reunion', lat: -20.3, lon: 57.5 },
-  { id: 'ATL-CV', name: 'Cape Verde/South Atlantic Gateway', lat: 16.7, lon: -22.9 },
-
-  // Africa
-  { id: 'AF-MA', name: 'Casablanca/Algiers', lat: 34.5, lon: -3.0 },
-  { id: 'AF-NG', name: 'Lagos/West Africa', lat: 6.5, lon: 3.4 },
-  { id: 'AF-ET', name: 'Addis Ababa/Nairobi', lat: 4.0, lon: 37.8 },
-  { id: 'AF-ZA1', name: 'Johannesburg/Pretoria', lat: -26.1, lon: 28.2 },
-  { id: 'AF-ZA2', name: 'Cape Town', lat: -33.9, lon: 18.6 },
-
-  // South America
-  { id: 'SA-CO', name: 'Bogota/Medellin', lat: 5.0, lon: -74.5 },
-  { id: 'SA-PE', name: 'Lima/Quito', lat: -10.0, lon: -77.5 },
-  { id: 'SA-BR1', name: 'Sao Paulo/Rio', lat: -23.2, lon: -45.5 },
-  { id: 'SA-BR2', name: 'Brasilia/Salvador', lat: -15.0, lon: -44.0 },
-  { id: 'SA-AR', name: 'Buenos Aires/Montevideo', lat: -34.6, lon: -58.4 },
-  { id: 'SA-CL', name: 'Santiago/Chile', lat: -33.4, lon: -70.7 },
-
-  // Oceania (Australia & New Zealand)
-  { id: 'AU-SYD', name: 'Sydney/Brisbane', lat: -31.0, lon: 151.5 },
-  { id: 'AU-MEL', name: 'Melbourne/Adelaide', lat: -37.2, lon: 143.0 },
-  { id: 'AU-PER', name: 'Perth/West Australia', lat: -31.9, lon: 116.0 },
-  { id: 'AU-DRW', name: 'Darwin/Timor Sea Gateway', lat: -12.4, lon: 130.9 },
-  { id: 'NZ', name: 'Auckland/Wellington', lat: -38.5, lon: 175.0 }
-];
+export const GLOBAL_LIVE_HUBS = buildInterleavedGlobalHubs(HUB_REGION_GROUPS);
 
 /**
  * Parse a raw 17-element OpenSky state vector array into a normalized live ADS-B flight object.
@@ -349,7 +377,14 @@ export class LiveAdsbClient {
     this.flyItalyKey = options.flyItalyKey || process.env.FLYITALY_API_KEY || '';
     this.flyItalyGlobal = String(options.flyItalyGlobal ?? process.env.FLYITALY_GLOBAL ?? '').toLowerCase() === 'true';
 
-    this.pollIntervalMs = Number(options.pollIntervalMs || process.env.OPENSKY_POLL_INTERVAL_MS || 20000);
+    this.serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
+    const hasPollOverride = options.pollIntervalMs !== undefined || process.env.OPENSKY_POLL_INTERVAL_MS !== undefined;
+    const hasAuthAtInit = Boolean((this.clientId && this.clientSecret) || (this.username && this.password));
+    this.pollIntervalMs = Number(
+      hasPollOverride
+        ? (options.pollIntervalMs || process.env.OPENSKY_POLL_INTERVAL_MS)
+        : (this.serverless && hasAuthAtInit ? 60_000 : 20_000)
+    );
     // Virtually uncapped so global snapshots show ALL airborne aircraft worldwide
     this.maxFlights = Number(options.maxFlights || process.env.MAX_FLIGHTS || 15000);
 
@@ -357,6 +392,7 @@ export class LiveAdsbClient {
     this.cachedOpenSky = [];
     this.lastOpenSkyFetchMs = 0;
     this.lastOpenSkySuccessMs = 0;
+    this.lastOpenSkyRedisLoadMs = 0;
     this.openSkyBackoffUntilMs = 0;
     this.lastOpenSkyError = null;
     this.inFlightOpenSky = null;
@@ -378,6 +414,9 @@ export class LiveAdsbClient {
     this.inFlightBoot = null;
     this.lastClientActivityMs = Date.now();
     this.lastFocusQuery = { lat: null, lon: null, at: 0 };
+    this.viewportScans = new Map(); // "latBucket:lonBucket" -> timestampMs
+    this.lastViewportFetchMs = 0;
+    this.inFlightViewport = null;
 
     // Strict global upstream rate guard (<= 1 req / 1.2s per provider regardless of visitor count)
     this.minProviderIntervalMs = Number(options.minProviderIntervalMs || 1200);
@@ -397,8 +436,10 @@ export class LiveAdsbClient {
     this.specialFeedCycle = 0;
     this.specialFeeds = { milCount: 0, emergencyCount: 0, lastAt: null };
 
-    // 1-second cold-boot warm-start persistence (Upstash Redis 5-min TTL + optional local file)
-    this.serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
+    // Cold-boot warm-start persistence (Upstash Redis + optional local file)
+    this.hubRetentionMs = Number(options.hubRetentionMs || (this.serverless ? 480_000 : 320_000));
+    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 600_000 : 300_000));
+    this.warmStartRedisTtlSec = Number(options.warmStartRedisTtlSec || (this.serverless ? 900 : 300));
     this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
     this.warmStartFile = this.serverless
@@ -533,7 +574,172 @@ export class LiveAdsbClient {
     }
   }
 
-  async fetchOpenSky() {
+  _enrichFromHubCache(flight) {
+    if (!flight || !flight.icao24) return flight;
+    const cached = this.hubFlights.get(flight.icao24)?.flight;
+    if (!cached) return flight;
+    const out = { ...flight };
+    if (out.aircraftType === 'ADS-B' && cached.aircraftType && cached.aircraftType !== 'ADS-B') {
+      out.aircraftType = cached.aircraftType;
+      out.aircraftLabel = cached.aircraftLabel || out.aircraftLabel;
+    }
+    if ((!out.registration || out.registration === out.icao24.toUpperCase()) && cached.registration) {
+      out.registration = cached.registration;
+    }
+    if (!out.category && cached.category) out.category = cached.category;
+    if (!out.year && cached.year) out.year = cached.year;
+    if (!out.iataFlight && cached.iataFlight) out.iataFlight = cached.iataFlight;
+    if (!out.airlineName && cached.airlineName) out.airlineName = cached.airlineName;
+    if (!out.isMilitary && cached.isMilitary) out.isMilitary = true;
+    return out;
+  }
+
+  exportCompactOpenSkyPayload(flights = this.cachedOpenSky, updatedAt = this.lastOpenSkySuccessMs) {
+    if (!Array.isArray(flights) || flights.length === 0) return null;
+    const toRows = (list) => list.map((f) => [
+      f.icao24,
+      f.callsign === f.icao24.toUpperCase() ? '' : f.callsign,
+      f.originCountry || '',
+      Number(Number(f.lat).toFixed(3)),
+      Number(Number(f.lon).toFixed(3)),
+      Math.round(f.altitudeM || 0),
+      Math.round(f.speedMs || 0),
+      Math.round(f.heading || 0),
+      Number(Number(f.verticalRateMs || 0).toFixed(1)),
+      f.squawk && f.squawk !== '----' ? f.squawk : '',
+      Math.round(f.lastContact || updatedAt / 1000)
+    ]);
+
+    let subset = flights.length > 9000 ? this.sampleEvenly(flights, 9000) : flights;
+    let serialized = JSON.stringify({ updatedAt, rows: toRows(subset) });
+    // Stay safely below Upstash Redis 1 MB request body limit
+    if (serialized.length > 850_000) {
+      const target = Math.max(1000, Math.floor((subset.length * 800_000) / serialized.length));
+      subset = this.sampleEvenly(subset, target);
+      serialized = JSON.stringify({ updatedAt, rows: toRows(subset) });
+    }
+    return { updatedAt, count: subset.length, serialized };
+  }
+
+  importCompactOpenSkyPayload(data, nowMs = Date.now()) {
+    if (!data || !Array.isArray(data.rows) || typeof data.updatedAt !== 'number') return null;
+    const ageMs = nowMs - data.updatedAt;
+    if (ageMs < 0 || ageMs > 180_000) return null;
+    const flights = [];
+    for (let i = 0; i < data.rows.length; i++) {
+      const row = data.rows[i];
+      if (!Array.isArray(row) || row.length < 11) continue;
+      const icao24 = String(row[0] || '').trim().toLowerCase();
+      if (!icao24) continue;
+      const lat = Number(row[3]);
+      const lon = Number(row[4]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      const callsign = String(row[1] || '').trim() || icao24.toUpperCase();
+      const originCountryRaw = String(row[2] || '');
+      const altitudeM = Math.max(0, Math.round(Number(row[5]) || 0));
+      const altitudeFt = Math.round(altitudeM * 3.28084);
+      const speedMs = Math.max(0, Math.round(Number(row[6]) || 0));
+      const speedKts = Math.round(speedMs * 1.94384);
+      const speedKmh = Math.round(speedMs * 3.6);
+      const heading = ((Number(row[7]) || 0) % 360 + 360) % 360;
+      const verticalRateMs = Number(row[8]) || 0;
+      const verticalRateFpm = Math.round(verticalRateMs * 196.85);
+      const squawk = row[9] ? String(row[9]) : '----';
+      const lastContact = Number(row[10]) || Math.floor(data.updatedAt / 1000);
+      const country = resolveAircraftCountry(icao24, '', originCountryRaw);
+      const csInfo = decodeCallsign(callsign);
+
+      flights.push(this._enrichFromHubCache({
+        icao24,
+        callsign,
+        iataFlight: csInfo?.iataFlight || null,
+        airlineName: csInfo?.airlineKo || csInfo?.airlineEn || null,
+        originCountry: country.nameKo,
+        countryFlag: country.flag,
+        countryIso: country.iso,
+        aircraftType: 'ADS-B',
+        aircraftLabel: 'Live Transponder',
+        registration: icao24.toUpperCase(),
+        squawk,
+        lat,
+        lon,
+        altitudeM,
+        altitudeFt,
+        altGeomFt: null,
+        speedMs,
+        speedKts,
+        speedKmh,
+        heading,
+        verticalRateMs,
+        verticalRateFpm,
+        onGround: false,
+        positionSource: 'ADS-B',
+        category: null,
+        mach: null,
+        ias: null,
+        tas: null,
+        navAltFt: null,
+        navQnh: null,
+        oat: null,
+        windDir: null,
+        windSpeedKts: null,
+        emergency: null,
+        year: null,
+        rssi: null,
+        messages: null,
+        source: 'opensky',
+        lastContact
+      }));
+    }
+    if (flights.length === 0) return null;
+    this.cachedOpenSky = flights;
+    this.lastOpenSkySuccessMs = data.updatedAt;
+    this.lastOpenSkyFetchMs = data.updatedAt;
+    this.lastOpenSkyError = null;
+    this.diagnostics.opensky = { status: 'REDIS HIT', count: flights.length, error: null, at: new Date().toISOString() };
+    return { updatedAt: data.updatedAt, flights };
+  }
+
+  async loadOpenSkyFromRedis() {
+    if (!this.upstashUrl || !this.upstashToken) return null;
+    this.lastOpenSkyRedisLoadMs = Date.now();
+    try {
+      const res = await fetch(`${this.upstashUrl.replace(/\/$/, '')}/get/${encodeURIComponent(UPSTASH_OPENSKY_KEY)}`, {
+        headers: { Authorization: `Bearer ${this.upstashToken}` },
+        signal: AbortSignal.timeout(4000)
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (typeof json?.result === 'string' && json.result.length > 2) {
+        return this.importCompactOpenSkyPayload(JSON.parse(json.result));
+      }
+    } catch {
+      // Non-fatal
+    }
+    return null;
+  }
+
+  async saveOpenSkyToRedis(flights = this.cachedOpenSky, updatedAt = this.lastOpenSkySuccessMs) {
+    if (!this.upstashUrl || !this.upstashToken) return false;
+    const packed = this.exportCompactOpenSkyPayload(flights, updatedAt);
+    if (!packed) return false;
+    try {
+      const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.upstashToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(['SET', UPSTASH_OPENSKY_KEY, packed.serialized, 'EX', 180]),
+        signal: AbortSignal.timeout(5000)
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async fetchOpenSky({ scheduleBackground = null } = {}) {
     const now = Date.now();
     if (this.cachedOpenSky.length > 0 && now - this.lastOpenSkyFetchMs < this.pollIntervalMs) {
       const elapsedSec = (now - this.lastOpenSkySuccessMs) / 1000;
@@ -544,6 +750,23 @@ export class LiveAdsbClient {
         updatedAt: this.lastOpenSkySuccessMs,
         flights: this.cachedOpenSky.map((f) => deadReckonFlight(f, elapsedSec))
       };
+    }
+
+    // In serverless deployments with Upstash, share one global OpenSky snapshot across all warm instances
+    if (this.serverless && this.upstashUrl && this.upstashToken &&
+      now - this.lastOpenSkySuccessMs >= this.pollIntervalMs &&
+      now - this.lastOpenSkyRedisLoadMs >= 15_000) {
+      const redisHit = await this.loadOpenSkyFromRedis();
+      if (redisHit && Date.now() - redisHit.updatedAt < this.pollIntervalMs) {
+        const elapsedSec = (Date.now() - redisHit.updatedAt) / 1000;
+        return {
+          ok: true,
+          source: 'opensky',
+          cached: true,
+          updatedAt: redisHit.updatedAt,
+          flights: redisHit.flights.map((f) => deadReckonFlight(f, elapsedSec))
+        };
+      }
     }
 
     if (now < this.openSkyBackoffUntilMs) {
@@ -557,14 +780,15 @@ export class LiveAdsbClient {
     }
 
     if (this.inFlightOpenSky) return this.inFlightOpenSky;
-    this.inFlightOpenSky = this._doFetchOpenSky().finally(() => {
+    this.inFlightOpenSky = this._doFetchOpenSky({ scheduleBackground }).finally(() => {
       this.inFlightOpenSky = null;
     });
     return this.inFlightOpenSky;
   }
 
-  async _doFetchOpenSky() {
+  async _doFetchOpenSky({ scheduleBackground = null } = {}) {
     this.lastOpenSkyFetchMs = Date.now();
+    this.upstreamCallCounts.opensky++;
     try {
       const headers = {
         Accept: 'application/json',
@@ -574,7 +798,7 @@ export class LiveAdsbClient {
 
       const res = await fetch(OPENSKY_STATES_URL, {
         headers,
-        signal: AbortSignal.timeout(7500)
+        signal: AbortSignal.timeout(8500)
       });
 
       if (!res.ok) {
@@ -582,7 +806,10 @@ export class LiveAdsbClient {
           ? 'OpenSky 요청 한도 초과 (HTTP 429)'
           : `OpenSky 응답 오류 (HTTP ${res.status})`;
         this.lastOpenSkyError = msg;
-        this.openSkyBackoffUntilMs = Date.now() + (res.status === 429 || res.status === 403 ? 120_000 : 45_000);
+        const backoffMs = res.status === 429
+          ? 900_000
+          : (res.status === 403 ? 120_000 : 45_000);
+        this.openSkyBackoffUntilMs = Date.now() + backoffMs;
         this.diagnostics.opensky = { status: `HTTP ${res.status}`, count: 0, error: msg, at: new Date().toISOString() };
         return { ok: false, source: 'opensky', error: msg, flights: [] };
       }
@@ -595,7 +822,7 @@ export class LiveAdsbClient {
       for (const vec of rawStates) {
         const flight = parseOpenSkyStateVector(vec, nowSec);
         if (flight && !flight.onGround) {
-          parsed.push(flight);
+          parsed.push(this._enrichFromHubCache(flight));
         }
       }
 
@@ -605,6 +832,14 @@ export class LiveAdsbClient {
       this.lastOpenSkyError = null;
       this.openSkyBackoffUntilMs = 0;
       this.diagnostics.opensky = { status: 'HTTP 200', count: parsed.length, error: null, at: new Date().toISOString() };
+
+      if (this.upstashUrl && this.upstashToken) {
+        if (typeof scheduleBackground === 'function') {
+          scheduleBackground(() => this.saveOpenSkyToRedis(sampled, this.lastOpenSkySuccessMs));
+        } else {
+          await this.saveOpenSkyToRedis(sampled, this.lastOpenSkySuccessMs);
+        }
+      }
 
       return {
         ok: true,
@@ -725,9 +960,8 @@ export class LiveAdsbClient {
     if (typeof this.onFlightsObserved === 'function' && flights.length > 0) {
       this.onFlightsObserved(flights, now);
     }
-    // Retain contacts up to 320s (5m20s) so flights stay continuously live across 103-cell idle sweeps
     for (const [key, entry] of this.hubFlights.entries()) {
-      if (now - entry.fetchedAt > 320_000) {
+      if (now - entry.fetchedAt > this.hubRetentionMs) {
         this.hubFlights.delete(key);
       }
     }
@@ -735,11 +969,12 @@ export class LiveAdsbClient {
 
   _getHubSnapshot() {
     const now = Date.now();
+    const maxAgeSec = this.hubRetentionMs / 1000;
     const list = [];
     for (const entry of this.hubFlights.values()) {
       const ageSec = (now - entry.fetchedAt) / 1000;
-      if (ageSec <= 320) {
-        list.push(deadReckonFlight(entry.flight, Math.min(ageSec, 120)));
+      if (ageSec <= maxAgeSec) {
+        list.push(deadReckonFlight(entry.flight, Math.min(ageSec, 150)));
       }
     }
     return this.sampleEvenly(list, this.maxFlights);
@@ -754,6 +989,105 @@ export class LiveAdsbClient {
       }
     }
     return out;
+  }
+
+  _viewportBucketKey(lat, lon) {
+    return `${Math.round(lat / 4)}:${Math.round(lon / 4)}`;
+  }
+
+  needsViewportFetch(lat, lon, nowMs = Date.now()) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+    if (this.flyItalyKey && this.flyItalyGlobal && this.cachedFlyItaly.length > 0 &&
+      nowMs - this.lastFlyItalySuccessMs < 90_000) {
+      return false;
+    }
+    if (this.cachedOpenSky.length > 0 &&
+      nowMs - this.lastOpenSkySuccessMs < Math.max(this.pollIntervalMs * 2, 120_000)) {
+      return false;
+    }
+
+    const bucketKey = this._viewportBucketKey(lat, lon);
+    const lastScanMs = this.viewportScans.get(bucketKey) || 0;
+    if (nowMs - lastScanMs < 45_000) return false;
+
+    const deg2rad = Math.PI / 180;
+    const latRad = lat * deg2rad;
+    for (const entry of this.activeHubCoverage.values()) {
+      if (nowMs - entry.updatedAt > 180_000) continue;
+      if (Math.abs(entry.lat - lat) > 5) continue;
+      const dLat = (entry.lat - lat) * deg2rad;
+      const dLon = (entry.lon - lon) * deg2rad;
+      const a = Math.sin(dLat / 2) ** 2 +
+        Math.cos(latRad) * Math.cos(entry.lat * deg2rad) * Math.sin(dLon / 2) ** 2;
+      const km = 2 * 6371.0088 * Math.asin(Math.min(1, Math.sqrt(a)));
+      if (km <= 420) return false;
+    }
+
+    let freshNearby = 0;
+    for (const entry of this.hubFlights.values()) {
+      if (nowMs - entry.fetchedAt > 180_000) continue;
+      const f = entry.flight;
+      if (Math.abs(f.lat - lat) > 5) continue;
+      const dLat = (f.lat - lat) * deg2rad;
+      const dLon = (f.lon - lon) * deg2rad;
+      const a = Math.sin(dLat / 2) ** 2 +
+        Math.cos(latRad) * Math.cos(f.lat * deg2rad) * Math.sin(dLon / 2) ** 2;
+      const km = 2 * 6371.0088 * Math.asin(Math.min(1, Math.sqrt(a)));
+      if (km <= 420 && ++freshNearby >= 3) return false;
+    }
+    return true;
+  }
+
+  async fetchViewportImmediate(lat, lon) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return 0;
+    if (this.inFlightViewport) return this.inFlightViewport;
+
+    const now = Date.now();
+    this.lastViewportFetchMs = now;
+    const bucketKey = this._viewportBucketKey(lat, lon);
+
+    this.inFlightViewport = (async () => {
+      const waitFi = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbFiCallMs));
+      const waitLol = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbLolCallMs));
+      const [resFi, resLol] = await Promise.all([
+        (async () => {
+          if (waitFi > 0 && waitFi <= 1300) await new Promise((r) => setTimeout(r, waitFi + 2));
+          return this.fetchAdsbFi(lat, lon, 250);
+        })(),
+        (async () => {
+          if (waitLol > 0 && waitLol <= 1300) await new Promise((r) => setTimeout(r, waitLol + 2));
+          return this.fetchAdsbLol(lat, lon, 250);
+        })()
+      ]);
+
+      const stamp = Date.now();
+      if (resFi.ok || resLol.ok) {
+        this.viewportScans.set(bucketKey, stamp);
+        if (this.viewportScans.size > 120) {
+          const oldest = this.viewportScans.keys().next().value;
+          if (oldest) this.viewportScans.delete(oldest);
+        }
+      }
+      let merged = [];
+      if (resFi.ok && resFi.flights.length > 0) merged = merged.concat(resFi.flights);
+      if (resLol.ok && resLol.flights.length > 0) merged = merged.concat(resLol.flights);
+      if (merged.length > 0) {
+        this._mergeIntoHubCache(merged);
+        if (merged.length >= 3) {
+          this.activeHubCoverage.set(`VP:${bucketKey}`, {
+            lat: Number(lat),
+            lon: Number(lon),
+            count: merged.length,
+            updatedAt: stamp
+          });
+        }
+      }
+      return merged.length;
+    })().finally(() => {
+      this.inFlightViewport = null;
+    });
+
+    return this.inFlightViewport;
   }
 
   _filterNearbyCached(lat, lon, distNm = 250) {
@@ -855,7 +1189,7 @@ export class LiveAdsbClient {
    */
   async harvestServerlessBatch({ lat = 37.46, lon = 126.44, pairs = 2, includeSpecial = false } = {}) {
     if (this.inFlightServerlessBatch) return this.inFlightServerlessBatch;
-    const count = Math.max(1, Math.min(8, Number(pairs) || 1));
+    const count = Math.max(1, Math.min(10, Number(pairs) || 1));
 
     this.inFlightServerlessBatch = (async () => {
       let totalHarvested = 0;
@@ -921,7 +1255,7 @@ export class LiveAdsbClient {
     return this.inFlightBoot;
   }
 
-  async fetchLiveFlights({ provider = 'opensky', lat = 37.46, lon = 126.44, distNm = 250 } = {}) {
+  async fetchLiveFlights({ provider = 'opensky', lat = 37.46, lon = 126.44, distNm = 250, focus = false, scheduleBackground = null } = {}) {
     this.lastClientActivityMs = Date.now();
 
     if (provider === 'adsbfi') {
@@ -967,7 +1301,7 @@ export class LiveAdsbClient {
     const hasOpenSkyAuth = Boolean((this.clientId && this.clientSecret) || (this.username && this.password));
     let globalRes = { ok: false, error: null, flights: [] };
     if (hasOpenSkyAuth || (this.cachedOpenSky.length > 0 && Date.now() - this.lastOpenSkySuccessMs < 90_000)) {
-      globalRes = await this.fetchOpenSky();
+      globalRes = await this.fetchOpenSky({ scheduleBackground });
       if (globalRes.ok && globalRes.flights.length > 0) {
         return globalRes;
       }
@@ -976,12 +1310,34 @@ export class LiveAdsbClient {
     }
 
     // Global mode priority 3: 103-cell shared planetary cache (ZERO per-visitor upstream spikes!)
+    let backgroundScheduled = false;
     if (this.serverless) {
-      if (this.hubFlights.size === 0) {
-        await this.harvestServerlessBatch({ lat, lon, pairs: 3, includeSpecial: true });
-      } else if (Date.now() - this.lastServerlessHarvestMs >= 9_000) {
+      const runBgBatch = (pairs) => {
+        backgroundScheduled = true;
         const wantSpecial = Date.now() - this.lastSpecialFeedMs >= 60_000;
-        await this.harvestServerlessBatch({ lat, lon, pairs: 1, includeSpecial: wantSpecial });
+        const task = () => this.harvestServerlessBatch({ lat, lon, pairs, includeSpecial: wantSpecial });
+        if (typeof scheduleBackground === 'function') {
+          scheduleBackground(task);
+        } else {
+          task().catch(() => {});
+        }
+      };
+
+      if (this.hubFlights.size === 0) {
+        // Return first 2 hubs in ~0.5s instead of blocking response for several sequential pairs
+        await this._harvestOnePair({ lat, lon, _priority: true });
+        this.viewportScans.set(this._viewportBucketKey(lat, lon), Date.now());
+        this.lastServerlessHarvestMs = Date.now();
+        runBgBatch(5);
+      } else {
+        if (focus && this.needsViewportFetch(lat, lon)) {
+          await this.fetchViewportImmediate(lat, lon);
+        }
+        const needMoreCells = this.scannedCells.size < GLOBAL_LIVE_HUBS.length;
+        const cooldownMs = needMoreCells ? 5_000 : 10_000;
+        if (Date.now() - this.lastServerlessHarvestMs >= cooldownMs) {
+          runBgBatch(needMoreCells ? 5 : 3);
+        }
       }
     } else {
       this._ensureHubHarvesterRunning();
@@ -1005,6 +1361,7 @@ export class LiveAdsbClient {
         updatedAt: Date.now(),
         totalRaw: this.hubFlights.size,
         scanProgress,
+        backgroundScheduled,
         notice: done
           ? null
           : `전 세계 ${scanProgress.total}구역 실시간 스캔 중 (${scanProgress.completed}/${scanProgress.total}) — OpenSky 제한으로 adsb.fi+adsb.lol 통합 수신`,
@@ -1022,12 +1379,12 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Export freshest live flights + active coverage hubs for 1-second cold-boot recovery.
+   * Export freshest live flights + active coverage hubs + round-robin cursor for instant cold-boot recovery.
    */
   exportLiveState(nowMs = Date.now()) {
     const flights = [];
     for (const [icao24, entry] of this.hubFlights.entries()) {
-      if (nowMs - entry.fetchedAt > 300_000) continue;
+      if (nowMs - entry.fetchedAt > this.warmStartMaxAgeMs) continue;
       flights.push({ icao24, fetchedAt: entry.fetchedAt, flight: entry.flight });
     }
     if (flights.length > MAX_WARMSTART_FLIGHTS) {
@@ -1043,6 +1400,7 @@ export class LiveAdsbClient {
     return {
       version: 1,
       savedAt: nowMs,
+      hubCursor: this.hubCursor % GLOBAL_LIVE_HUBS.length,
       scannedCells: Array.from(this.scannedCells),
       activeHubs: hubs,
       flights
@@ -1050,15 +1408,16 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Restore recent live flights & active terrestrial coverage hubs immediately on boot.
+   * Restore recent live flights, active terrestrial coverage hubs, and scan cursor immediately on boot.
    */
   importLiveState(data, nowMs = Date.now()) {
     if (!data || !Array.isArray(data.flights)) return 0;
+    const maxImportAgeMs = Math.max(this.hubRetentionMs, this.warmStartMaxAgeMs);
     let restored = 0;
     for (const item of data.flights) {
       if (!item?.icao24 || !item?.flight || typeof item.fetchedAt !== 'number') continue;
       const ageMs = nowMs - item.fetchedAt;
-      if (ageMs < 0 || ageMs > 320_000) continue;
+      if (ageMs < 0 || ageMs > maxImportAgeMs) continue;
       if (!this.hubFlights.has(item.icao24)) {
         this.hubFlights.set(item.icao24, { flight: item.flight, fetchedAt: item.fetchedAt });
         restored++;
@@ -1080,6 +1439,9 @@ export class LiveAdsbClient {
       for (const id of data.scannedCells) {
         if (typeof id === 'string') this.scannedCells.add(id);
       }
+    }
+    if (Number.isInteger(data.hubCursor) && data.hubCursor >= 0) {
+      this.hubCursor = data.hubCursor % GLOBAL_LIVE_HUBS.length;
     }
     this.warmRestoredCount = restored;
     return restored;
@@ -1119,15 +1481,15 @@ export class LiveAdsbClient {
   async saveWarmStartState() {
     const payload = this.exportLiveState();
     if (payload.flights.length === 0) return false;
-    const serialized = JSON.stringify(payload);
     let saved = false;
 
     if (this.warmStartFile) {
       try {
+        const serializedFile = JSON.stringify(payload);
         const dir = path.dirname(this.warmStartFile);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
         const tmp = `${this.warmStartFile}.tmp`;
-        fs.writeFileSync(tmp, serialized, 'utf8');
+        fs.writeFileSync(tmp, serializedFile, 'utf8');
         fs.renameSync(tmp, this.warmStartFile);
         saved = true;
       } catch {
@@ -1137,13 +1499,29 @@ export class LiveAdsbClient {
 
     if (this.upstashUrl && this.upstashToken) {
       try {
+        // Strip null/false fields & stay safely below Upstash 1 MB request size limit
+        const compactFlights = payload.flights.map((item) => {
+          const cf = {};
+          for (const [k, v] of Object.entries(item.flight || {})) {
+            if (v !== null && v !== undefined && v !== false) cf[k] = v;
+          }
+          return { icao24: item.icao24, fetchedAt: item.fetchedAt, flight: cf };
+        });
+        let redisPayload = { ...payload, flights: compactFlights };
+        let serializedRedis = JSON.stringify(redisPayload);
+        if (serializedRedis.length > 860_000) {
+          const target = Math.max(400, Math.floor((compactFlights.length * 800_000) / serializedRedis.length));
+          redisPayload = { ...redisPayload, flights: this.sampleEvenly(compactFlights, target) };
+          serializedRedis = JSON.stringify(redisPayload);
+        }
+
         const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${this.upstashToken}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify(['SET', UPSTASH_WARMSTART_KEY, serialized, 'EX', 300]),
+          body: JSON.stringify(['SET', UPSTASH_WARMSTART_KEY, serializedRedis, 'EX', this.warmStartRedisTtlSec]),
           signal: AbortSignal.timeout(5000)
         });
         if (res.ok) saved = true;

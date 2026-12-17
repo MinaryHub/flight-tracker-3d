@@ -3,7 +3,7 @@
   "fluid": true,
   "functions": {
     "api/index.js": {
-      "maxDuration": 30,
+      "maxDuration": 60,
       "excludeFiles": "{screenshots/**,test/**,.github/**,data/**}"
     }
   },
