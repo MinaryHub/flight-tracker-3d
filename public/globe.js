@@ -163,6 +163,14 @@ export class Globe3D {
     this.screenFlights = [];
     this.screenAirports = [];
 
+    // Offscreen static globe layer cache (eliminates redundant 50m vector redraws when stationary)
+    this.baseCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+    this.baseCtx = this.baseCanvas ? this.baseCanvas.getContext('2d') : null;
+    this._baseCacheKey = '';
+    this._baseCacheTimeMs = 0;
+    this._baseCachedAirports = [];
+    this._baseCacheRedraws = 0;
+
     // Interaction state
     this.isDragging = false;
     this.dragMoved = false;
@@ -189,6 +197,7 @@ export class Globe3D {
     this.lakePolygons = Array.isArray(geo.lakes)
       ? geo.lakes.map((ring) => buildGeoEntry(densifyFlatRing(ring, scale, 2.6, true)))
       : [];
+    this._baseCacheKey = '';
   }
 
   _generateStarfield(count) {
@@ -218,10 +227,12 @@ export class Globe3D {
       ...a,
       vec: latLonToVec3(a.lat, a.lon)
     }));
+    this._baseCacheKey = '';
   }
 
   setOption(key, value) {
     this.options[key] = value;
+    this._baseCacheKey = '';
   }
 
   setSelectedFlight(icao24, fly = false) {
@@ -261,6 +272,11 @@ export class Globe3D {
     this.canvas.height = Math.round(this.height * this.dpr);
     this.canvas.style.width = `${this.width}px`;
     this.canvas.style.height = `${this.height}px`;
+    if (this.baseCanvas) {
+      this.baseCanvas.width = this.canvas.width;
+      this.baseCanvas.height = this.canvas.height;
+    }
+    this._baseCacheKey = '';
   }
 
   _bindEvents() {
@@ -513,154 +529,202 @@ export class Globe3D {
     const W = this.width;
     const H = this.height;
     const isLight = this.options.isLight;
-
-    ctx.save();
-    ctx.scale(this.dpr, this.dpr);
-
-    // 1. Background
-    if (isLight) {
-      const bgGrad = ctx.createRadialGradient(W * 0.5, H * 0.45, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
-      bgGrad.addColorStop(0, '#eef4fb');
-      bgGrad.addColorStop(1, '#dce7f3');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, W, H);
-    } else {
-      const bgGrad = ctx.createRadialGradient(W * 0.5, H * 0.48, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.75);
-      bgGrad.addColorStop(0, '#0a1628');
-      bgGrad.addColorStop(0.65, '#050c17');
-      bgGrad.addColorStop(1, '#02060d');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, W, H);
-
-      // Subtle starfield
-      for (const s of this.stars) {
-        ctx.fillStyle = `rgba(210, 228, 255, ${s.alpha})`;
-        ctx.beginPath();
-        ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
     const cx = W * 0.5;
     const cy = H * 0.5;
     const baseRadius = W < H ? Math.min(W * 0.45, H * 0.36) : Math.min(W, H) * 0.39;
     const R = baseRadius * this.zoom;
     const mat = this._computeRotationMatrix();
 
-    // Solar direction in rotated camera space
-    const sun = computeSubsolarPoint();
-    const sunWorld = latLonToVec3(sun.lat, sun.lon);
-    const sunCam = this._rotateVec(sunWorld, mat);
+    const baseKey = [
+      W, H, this.dpr,
+      this.camLat.toFixed(4),
+      this.camLon.toFixed(4),
+      this.zoom.toFixed(5),
+      isLight ? 1 : 0,
+      this.options.dayNight ? 1 : 0,
+      this.options.showGraticule ? 1 : 0,
+      this.options.showBorders ? 1 : 0,
+      this.options.showPlaces ? 1 : 0,
+      this.options.showAirports ? 1 : 0,
+      this.options.lang || 'en',
+      this.selectedAirportIata || '',
+      this.landPolygons.length,
+      this.airports.length
+    ].join('|');
 
-    // 2. Atmospheric outer halo
-    const haloGrad = ctx.createRadialGradient(cx, cy, R * 0.94, cx, cy, R * 1.15);
-    if (isLight) {
-      haloGrad.addColorStop(0, 'rgba(56, 145, 226, 0.24)');
-      haloGrad.addColorStop(0.55, 'rgba(96, 165, 250, 0.09)');
-      haloGrad.addColorStop(1, 'rgba(96, 165, 250, 0)');
+    const needsBaseRedraw = !this.baseCtx ||
+      this._baseCacheKey !== baseKey ||
+      (this.options.dayNight && now - this._baseCacheTimeMs > 60_000);
+
+    const drawStaticBase = (bctx) => {
+      // 1. Background
+      if (isLight) {
+        const bgGrad = bctx.createRadialGradient(W * 0.5, H * 0.45, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
+        bgGrad.addColorStop(0, '#eef4fb');
+        bgGrad.addColorStop(1, '#dce7f3');
+        bctx.fillStyle = bgGrad;
+        bctx.fillRect(0, 0, W, H);
+      } else {
+        const bgGrad = bctx.createRadialGradient(W * 0.5, H * 0.48, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.75);
+        bgGrad.addColorStop(0, '#0a1628');
+        bgGrad.addColorStop(0.65, '#050c17');
+        bgGrad.addColorStop(1, '#02060d');
+        bctx.fillStyle = bgGrad;
+        bctx.fillRect(0, 0, W, H);
+
+        // Subtle starfield
+        for (const s of this.stars) {
+          bctx.fillStyle = `rgba(210, 228, 255, ${s.alpha})`;
+          bctx.beginPath();
+          bctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+          bctx.fill();
+        }
+      }
+
+      // Solar direction in rotated camera space
+      const sun = computeSubsolarPoint();
+      const sunWorld = latLonToVec3(sun.lat, sun.lon);
+      const sunCam = this._rotateVec(sunWorld, mat);
+
+      // 2. Atmospheric outer halo
+      const haloGrad = bctx.createRadialGradient(cx, cy, R * 0.94, cx, cy, R * 1.15);
+      if (isLight) {
+        haloGrad.addColorStop(0, 'rgba(56, 145, 226, 0.24)');
+        haloGrad.addColorStop(0.55, 'rgba(96, 165, 250, 0.09)');
+        haloGrad.addColorStop(1, 'rgba(96, 165, 250, 0)');
+      } else {
+        haloGrad.addColorStop(0, 'rgba(56, 189, 248, 0.26)');
+        haloGrad.addColorStop(0.45, 'rgba(14, 116, 194, 0.10)');
+        haloGrad.addColorStop(1, 'rgba(14, 116, 194, 0)');
+      }
+      bctx.fillStyle = haloGrad;
+      bctx.beginPath();
+      bctx.arc(cx, cy, R * 1.15, 0, Math.PI * 2);
+      bctx.fill();
+
+      // 3. Ocean sphere body (clipped to planet disc)
+      bctx.save();
+      bctx.beginPath();
+      bctx.arc(cx, cy, R, 0, Math.PI * 2);
+      bctx.clip();
+
+      const lightOffsetX = this.options.dayNight ? sunCam[0] * R * 0.45 : -R * 0.32;
+      const lightOffsetY = this.options.dayNight ? -sunCam[1] * R * 0.45 : -R * 0.28;
+      const oceanGrad = bctx.createRadialGradient(
+        cx + lightOffsetX,
+        cy + lightOffsetY,
+        R * 0.08,
+        cx,
+        cy,
+        R * 1.05
+      );
+      if (isLight) {
+        oceanGrad.addColorStop(0, '#c8e1f6');
+        oceanGrad.addColorStop(0.6, '#9fc7e8');
+        oceanGrad.addColorStop(1, '#7ba9d1');
+      } else {
+        oceanGrad.addColorStop(0, '#123152');
+        oceanGrad.addColorStop(0.58, '#0b1e36');
+        oceanGrad.addColorStop(1, '#050e1c');
+      }
+      bctx.fillStyle = oceanGrad;
+      bctx.fillRect(cx - R - 2, cy - R - 2, R * 2 + 4, R * 2 + 4);
+
+      // 4. Adaptive Lat/Lon Graticule (subdivides cleanly as user zooms in)
+      if (this.options.showGraticule) {
+        this._drawGraticule(bctx, mat, cx, cy, R, isLight);
+      }
+
+      // 5. High-Resolution Continents, Islands, Major Lakes & Country Borders
+      this._drawLandmasses(bctx, mat, cx, cy, R, isLight);
+      if (this.lakePolygons.length > 0) {
+        this._drawLakes(bctx, mat, cx, cy, R, isLight);
+      }
+      if (this.options.showBorders && this.borderLines.length > 0) {
+        this._drawBorders(bctx, mat, cx, cy, R, isLight);
+      }
+
+      // 6. Real-time Day/Night terminator & Night City Lights
+      if (this.options.dayNight) {
+        this._drawTerminatorAndCities(bctx, mat, sunWorld, sunCam, cx, cy, R, isLight);
+      }
+
+      // Inner spherical rim lighting
+      const rimGrad = bctx.createRadialGradient(cx, cy, R * 0.78, cx, cy, R);
+      rimGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      rimGrad.addColorStop(0.82, isLight ? 'rgba(30, 64, 110, 0.06)' : 'rgba(56, 189, 248, 0.04)');
+      rimGrad.addColorStop(1, isLight ? 'rgba(30, 64, 110, 0.24)' : 'rgba(125, 211, 252, 0.26)');
+      bctx.fillStyle = rimGrad;
+      bctx.beginPath();
+      bctx.arc(cx, cy, R, 0, Math.PI * 2);
+      bctx.fill();
+
+      // 7. Geographic Place Names & Airport Hubs (shared collision boxes so labels never overlap)
+      const labelBoxes = [];
+      if (this.options.showPlaces) {
+        this._drawPlaces(bctx, mat, cx, cy, R, isLight, labelBoxes);
+      }
+
+      // 8. Airport Hubs (on globe surface)
+      if (this.options.showAirports) {
+        this._drawAirports(bctx, mat, cx, cy, R, isLight, labelBoxes);
+      } else {
+        this.screenAirports = [];
+      }
+
+      bctx.restore(); // End planet disc clip
+
+      // Subtle crisp planet border
+      bctx.strokeStyle = isLight ? 'rgba(59, 130, 246, 0.35)' : 'rgba(125, 211, 252, 0.28)';
+      bctx.lineWidth = 1.2;
+      bctx.beginPath();
+      bctx.arc(cx, cy, R, 0, Math.PI * 2);
+      bctx.stroke();
+    };
+
+    if (this.baseCtx) {
+      if (needsBaseRedraw) {
+        this.baseCtx.setTransform(1, 0, 0, 1, 0, 0);
+        this.baseCtx.clearRect(0, 0, this.baseCanvas.width, this.baseCanvas.height);
+        this.baseCtx.save();
+        this.baseCtx.scale(this.dpr, this.dpr);
+        drawStaticBase(this.baseCtx);
+        this.baseCtx.restore();
+        this._baseCacheKey = baseKey;
+        this._baseCacheTimeMs = now;
+        this._baseCachedAirports = this.screenAirports;
+        this._baseCacheRedraws++;
+      } else {
+        this.screenAirports = this._baseCachedAirports;
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(this.baseCanvas, 0, 0);
+      ctx.save();
+      ctx.scale(this.dpr, this.dpr);
     } else {
-      haloGrad.addColorStop(0, 'rgba(56, 189, 248, 0.26)');
-      haloGrad.addColorStop(0.45, 'rgba(14, 116, 194, 0.10)');
-      haloGrad.addColorStop(1, 'rgba(14, 116, 194, 0)');
-    }
-    ctx.fillStyle = haloGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, R * 1.15, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 3. Ocean sphere body (clipped to planet disc)
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(cx, cy, R, 0, Math.PI * 2);
-    ctx.clip();
-
-    const lightOffsetX = this.options.dayNight ? sunCam[0] * R * 0.45 : -R * 0.32;
-    const lightOffsetY = this.options.dayNight ? -sunCam[1] * R * 0.45 : -R * 0.28;
-    const oceanGrad = ctx.createRadialGradient(
-      cx + lightOffsetX,
-      cy + lightOffsetY,
-      R * 0.08,
-      cx,
-      cy,
-      R * 1.05
-    );
-    if (isLight) {
-      oceanGrad.addColorStop(0, '#c8e1f6');
-      oceanGrad.addColorStop(0.6, '#9fc7e8');
-      oceanGrad.addColorStop(1, '#7ba9d1');
-    } else {
-      oceanGrad.addColorStop(0, '#123152');
-      oceanGrad.addColorStop(0.58, '#0b1e36');
-      oceanGrad.addColorStop(1, '#050e1c');
-    }
-    ctx.fillStyle = oceanGrad;
-    ctx.fillRect(cx - R - 2, cy - R - 2, R * 2 + 4, R * 2 + 4);
-
-    // 4. Adaptive Lat/Lon Graticule (subdivides cleanly as user zooms in)
-    if (this.options.showGraticule) {
-      this._drawGraticule(ctx, mat, cx, cy, R, isLight);
-    }
-
-    // 5. High-Resolution Continents, Islands, Major Lakes & Country Borders
-    this._drawLandmasses(ctx, mat, cx, cy, R, isLight);
-    if (this.lakePolygons.length > 0) {
-      this._drawLakes(ctx, mat, cx, cy, R, isLight);
-    }
-    if (this.options.showBorders && this.borderLines.length > 0) {
-      this._drawBorders(ctx, mat, cx, cy, R, isLight);
-    }
-
-    // 6. Real-time Day/Night terminator & Night City Lights
-    if (this.options.dayNight) {
-      this._drawTerminatorAndCities(ctx, mat, sunWorld, sunCam, cx, cy, R, isLight);
-    }
-
-    // Inner spherical rim lighting
-    const rimGrad = ctx.createRadialGradient(cx, cy, R * 0.78, cx, cy, R);
-    rimGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    rimGrad.addColorStop(0.82, isLight ? 'rgba(30, 64, 110, 0.06)' : 'rgba(56, 189, 248, 0.04)');
-    rimGrad.addColorStop(1, isLight ? 'rgba(30, 64, 110, 0.24)' : 'rgba(125, 211, 252, 0.26)');
-    ctx.fillStyle = rimGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, R, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 7. Geographic Place Names & Airport Hubs (shared collision boxes so labels never overlap)
-    const labelBoxes = [];
-    if (this.options.showPlaces) {
-      this._drawPlaces(ctx, mat, cx, cy, R, isLight, labelBoxes);
-    }
-
-    // 8. Airport Hubs (on globe surface)
-    if (this.options.showAirports) {
-      this._drawAirports(ctx, mat, cx, cy, R, isLight, labelBoxes);
+      ctx.save();
+      ctx.scale(this.dpr, this.dpr);
+      drawStaticBase(ctx);
     }
 
     // 8.5 ATC Radar Range Rings (100 NM / 250 NM) around selected airport or aircraft
     const selectedAirport = this.selectedAirportIata
       ? this.airports.find((a) => a.iata === this.selectedAirportIata)
       : null;
-    const selectedForRing = selectedAirport
-      || (this.selectedIcao && this.zoom >= 1.4
-        ? this.flights.find((f) => f.icao24 === this.selectedIcao)
-        : null);
-    if (selectedForRing && Number.isFinite(selectedForRing.lat) && Number.isFinite(selectedForRing.lon)) {
-      this._drawRadarRangeRings(ctx, selectedForRing.lat, selectedForRing.lon, mat, cx, cy, R, isLight, Boolean(selectedAirport));
-    }
-
-    ctx.restore(); // End planet disc clip
-
-    // Subtle crisp planet border
-    ctx.strokeStyle = isLight ? 'rgba(59, 130, 246, 0.35)' : 'rgba(125, 211, 252, 0.28)';
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.arc(cx, cy, R, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // 9. Selected Flight 3D Live Track & Projected Heading Vector (or Route Arc if available)
     const selectedFlight = this.selectedIcao
       ? this.flights.find((f) => f.icao24 === this.selectedIcao)
       : null;
+    const selectedForRing = selectedAirport || (selectedFlight && this.zoom >= 1.4 ? selectedFlight : null);
+    if (selectedForRing && Number.isFinite(selectedForRing.lat) && Number.isFinite(selectedForRing.lon)) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, Math.PI * 2);
+      ctx.clip();
+      this._drawRadarRangeRings(ctx, selectedForRing.lat, selectedForRing.lon, mat, cx, cy, R, isLight, Boolean(selectedAirport));
+      ctx.restore();
+    }
+
+    // 9. Selected Flight 3D Live Track & Projected Heading Vector (or Route Arc if available)
     if (selectedFlight) {
       if (selectedFlight.originCoords && selectedFlight.destCoords) {
         this._drawSelectedRouteArc(ctx, selectedFlight, mat, cx, cy, R, isLight);

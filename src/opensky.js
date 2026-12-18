@@ -444,8 +444,8 @@ export class LiveAdsbClient {
 
     // Cold-boot warm-start persistence (Upstash Redis + optional local file)
     this.hubRetentionMs = Number(options.hubRetentionMs || (this.serverless ? 480_000 : 320_000));
-    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 600_000 : 300_000));
-    this.warmStartRedisTtlSec = Number(options.warmStartRedisTtlSec || (this.serverless ? 900 : 300));
+    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 1_200_000 : 300_000));
+    this.warmStartRedisTtlSec = Number(options.warmStartRedisTtlSec || (this.serverless ? 1800 : 300));
     this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
     this.warmStartFile = this.serverless
@@ -1006,11 +1006,29 @@ export class LiveAdsbClient {
     const now = Date.now();
     const out = [];
     for (const [id, entry] of this.activeHubCoverage.entries()) {
-      if (now - entry.updatedAt <= 20 * 60_000) {
+      if (now - entry.updatedAt <= 30 * 60_000) {
         out.push({ id, lat: entry.lat, lon: entry.lon });
       }
     }
     return out;
+  }
+
+  getCoverageMaskHubs() {
+    const active = this.getActiveCoverageHubs();
+    if (this.scannedCells.size >= 20 && active.length >= 15) {
+      return active;
+    }
+    // Cold-start / early-scan fallback: mask terrestrial regions with static 103 hubs so stale
+    // inland anchors never flood the globe as purple oceanic estimates while live hubs warm up.
+    const merged = new Map();
+    for (let i = 0; i < GLOBAL_LIVE_HUBS.length; i++) {
+      const h = GLOBAL_LIVE_HUBS[i];
+      merged.set(h.id, { id: h.id, lat: h.lat, lon: h.lon });
+    }
+    for (let i = 0; i < active.length; i++) {
+      merged.set(active[i].id, active[i]);
+    }
+    return Array.from(merged.values());
   }
 
   _viewportBucketKey(lat, lon) {

@@ -13,7 +13,7 @@ import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from '..
 import { I18N_DICTIONARY, getLang, setLang, t } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
 import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient } from '../public/flight-engine.js';
-import { createAppServer, createRequestHandler, createIpRateLimiter, parseMetarResponse } from '../src/server.js';
+import { createAppServer, createRequestHandler, createIpRateLimiter, parseMetarResponse, compactFlightForList } from '../src/server.js';
 import { normalizeVercelRequestUrl, getVercelWaitUntil } from '../api/index.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
@@ -1793,5 +1793,214 @@ test('34. fetchViewportImmediate uses primary-with-failover and enforces global 
     globalThis.fetch = origFetch;
   }
 });
+
+test('35. Cold-start getCoverageMaskHubs masks inland anchors and maxHeadingEstimates caps heading-only tracks while keeping route estimates', () => {
+  const client = new LiveAdsbClient({ serverless: true });
+  // Early cold start: 0 scannedCells, 0 active hubs -> falls back to all 103 static hubs
+  const coldMask = client.getCoverageMaskHubs();
+  assert.ok(coldMask.length >= GLOBAL_LIVE_HUBS.length, `Expected >=${GLOBAL_LIVE_HUBS.length} fallback mask hubs, got ${coldMask.length}`);
+  assert.equal(isInsideCoverage(37.5, 127.0, coldMask), true, 'Expected Seoul to be masked during cold start');
+  assert.equal(isInsideCoverage(45.0, -165.0, coldMask), false, 'Expected mid-North Pacific to remain unmasked');
+
+  // Verify OceanicEstimator caps heading-only tracks (freshest kept) while preserving all resolved oceanic routes
+  const est = new OceanicEstimator();
+  const t0 = 1_700_000_000_000;
+  const seed = [];
+  for (let i = 0; i < 6; i++) {
+    seed.push({
+      icao24: `71cc0${i}`,
+      callsign: `TST0${i}`,
+      lat: 45.0 + i * 0.2,
+      lon: -165.0 + i * 0.2,
+      altitudeFt: 35000,
+      speedKts: 460,
+      speedKmh: 852,
+      heading: 90,
+      onGround: false
+    });
+  }
+  est.observeLiveFlights(seed, t0);
+  // Make index 5 older than 0..4, and give index 0 a resolved oceanic route
+  est.anchors.get('71cc00').routeState = 'resolved';
+  est.anchors.get('71cc00').route = {
+    callsignIata: 'KE17',
+    origin: { iata: 'ICN', lat: 37.4691, lon: 126.4505 },
+    destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
+  };
+  est.anchors.get('71cc00').flight.lat = 39.0;
+  est.anchors.get('71cc00').flight.lon = 155.0;
+  est.anchors.get('71cc00').flight.heading = 65;
+  est.anchors.get('71cc05').observedAtMs = t0 - 15 * 60_000;
+
+  const result = est.getEstimatedFlights(new Set(), t0 + 10 * 60_000, coldMask, { maxHeadingEstimates: 2 });
+  const routeOut = result.filter((f) => f.estimateBasis === 'route');
+  const headingOut = result.filter((f) => f.estimateBasis === 'heading');
+  assert.equal(routeOut.length, 1, 'Resolved oceanic route must never be capped');
+  assert.equal(routeOut[0].icao24, '71cc00');
+  assert.equal(headingOut.length, 2, 'Heading-only estimates must obey maxHeadingEstimates');
+  assert.equal(headingOut.some((f) => f.icao24 === '71cc05'), false, 'Oldest heading-only anchor should be dropped first');
+  est.stop();
+});
+
+test('36. /api/cron/harvest enforces CRON_SECRET auth, per-IP rate limit, and unauthenticated global cooldown', async () => {
+  const mockAdsb = {
+    async fetchLiveFlights() { return { ok: true, source: 'adsb-global', updatedAt: Date.now(), flights: [] }; },
+    async harvestServerlessBatch() { return { pairsCompleted: 1, totalHarvested: 10, hubCount: 10, leasedByOther: false }; },
+    getStatus() { return { authenticated: false }; }
+  };
+
+  // Part A: CRON_SECRET enforced
+  const appAuth = createRequestHandler({
+    serverless: true,
+    adsbClient: mockAdsb,
+    cronSecret: 'super-secret-token',
+    cronRateLimitPerMin: 5
+  });
+  const callRoute = (handler, url, headers = {}, ip = '1.2.3.4') => new Promise((resolve) => {
+    const chunks = [];
+    const req = { method: 'GET', url, headers: { host: 'aeroglobe.vercel.app', ...headers }, socket: { remoteAddress: ip } };
+    const res = {
+      status: 200,
+      headers: {},
+      writeHead(s, h) { this.status = s; this.headers = h || {}; },
+      end(body) {
+        if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body));
+        resolve({ status: this.status, headers: this.headers, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      }
+    };
+    handler(req, res, { waitUntil: () => {} });
+  });
+
+  try {
+    const unauth = await callRoute(appAuth.handler, '/api/cron/harvest?pairs=2');
+    assert.equal(unauth.status, 401);
+
+    const bearerOk = await callRoute(appAuth.handler, '/api/cron/harvest?pairs=2', { authorization: 'Bearer super-secret-token' });
+    assert.equal(bearerOk.status, 200);
+    assert.equal(bearerOk.json.ok, true);
+
+    const queryOk = await callRoute(appAuth.handler, '/api/cron/harvest?pairs=2&key=super-secret-token');
+    assert.equal(queryOk.status, 200);
+    assert.equal(queryOk.json.ok, true);
+  } finally {
+    appAuth.close();
+  }
+
+  // Part B: Unauthenticated global cooldown + per-IP limit
+  const appCd = createRequestHandler({
+    serverless: true,
+    adsbClient: mockAdsb,
+    cronSecret: '',
+    cronMinIntervalMs: 30_000,
+    cronRateLimitPerMin: 2
+  });
+  try {
+    const first = await callRoute(appCd.handler, '/api/cron/harvest?pairs=2', {}, '2.2.2.2');
+    assert.equal(first.status, 200);
+    const secondDiffIp = await callRoute(appCd.handler, '/api/cron/harvest?pairs=2', {}, '3.3.3.3');
+    assert.equal(secondDiffIp.status, 429);
+    assert.ok(Number(secondDiffIp.headers['Retry-After']) >= 1);
+  } finally {
+    appCd.close();
+  }
+});
+
+test('37. compactFlightForList slims /api/flights payloads while search and single detail fallback keep full avionics', async () => {
+  const fullFlight = {
+    icao24: '71be88',
+    callsign: 'KAL088',
+    iataFlight: 'KE88',
+    airlineName: 'Korean Air',
+    originCountry: '대한민국',
+    countryFlag: '🇰🇷',
+    countryIso: 'KR',
+    aircraftType: 'B77W',
+    aircraftLabel: 'BOEING 777-300ER',
+    registration: 'HL8008',
+    squawk: '----',
+    lat: 37.46,
+    lon: 126.45,
+    altitudeM: 10668,
+    altitudeFt: 35000,
+    altGeomFt: 35125,
+    speedMs: 246.9,
+    speedKts: 480,
+    speedKmh: 889,
+    heading: 62.5,
+    verticalRateMs: 0,
+    verticalRateFpm: 0,
+    onGround: false,
+    positionSource: 'ADSB',
+    category: 'A5',
+    mach: 0.84,
+    ias: 280,
+    tas: 480,
+    navAltFt: 35000,
+    navQnh: 1013.2,
+    oat: -52,
+    windDir: 270,
+    windSpeedKts: 85,
+    emergency: null,
+    isMilitary: false,
+    year: '2019',
+    rssi: -14.2,
+    messages: 12345,
+    source: 'adsbfi',
+    lastContact: 1700000000
+  };
+
+  const compact = compactFlightForList(fullFlight);
+  assert.equal(compact.icao24, '71be88');
+  assert.equal(compact.callsign, 'KAL088');
+  assert.equal(compact.altitudeFt, 35000);
+  assert.equal(compact.speedKts, 480);
+  assert.equal(compact.registration, 'HL8008');
+  assert.equal('altitudeM' in compact, false);
+  assert.equal('speedKmh' in compact, false);
+  assert.equal('speedMs' in compact, false);
+  assert.equal('verticalRateFpm' in compact, false);
+  assert.equal('squawk' in compact, false);
+  assert.equal('onGround' in compact, false);
+  assert.equal('countryFlag' in compact, false);
+  assert.equal('originCountry' in compact, false);
+  assert.equal('mach' in compact, false);
+  assert.equal('rssi' in compact, false);
+  assert.equal('messages' in compact, false);
+
+  const rawSize = JSON.stringify(fullFlight).length;
+  const compactSize = JSON.stringify(compact).length;
+  assert.ok(compactSize < rawSize * 0.5, `Expected compact flight <50% of full size (${compactSize} vs ${rawSize})`);
+
+  // Verify HTTP /api/flights returns compact, while /api/flights/:icao24 fallback keeps full avionics
+  const mockAdsb = {
+    async fetchLiveFlights() {
+      return { ok: true, source: 'adsb-global', updatedAt: Date.now(), totalRaw: 1, flights: [fullFlight] };
+    },
+    getStatus() { return { authenticated: false }; }
+  };
+  const server = createAppServer({ adsbClient: mockAdsb, snapshotCacheMs: 3000 });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const listJson = await (await fetch(`${baseUrl}/api/flights?estimated=0`)).json();
+    assert.equal('mach' in listJson.flights[0], false);
+    assert.equal(listJson.flights[0].callsign, 'KAL088');
+
+    const detailJson = await (await fetch(`${baseUrl}/api/flights/71be88`)).json();
+    assert.equal(detailJson.ok, true);
+    assert.equal(detailJson.flight.mach, 0.84, 'Single-aircraft detail fallback must preserve full avionics');
+    assert.equal(detailJson.flight.windSpeedKts, 85);
+    assert.equal(detailJson.flight.rssi, -14.2);
+
+    // Search by originCountry (fullPayload-only field) still matches!
+    const searchJson = await (await fetch(`${baseUrl}/api/flights?estimated=0&q=${encodeURIComponent('대한민국')}`)).json();
+    assert.equal(searchJson.count, 1);
+    assert.equal(searchJson.flights[0].icao24, '71be88');
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
 
 

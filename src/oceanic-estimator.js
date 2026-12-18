@@ -158,6 +158,7 @@ export class OceanicEstimator {
     this.lookupBusy = false;
     this.persistTimer = null;
     this.lastPersistAt = null;
+    this.lastBackgroundLookupMs = 0;
     this.restoredCount = 0;
   }
 
@@ -461,8 +462,12 @@ export class OceanicEstimator {
    * Compute currently active Estimated positions for real aircraft that have flown out of live ADS-B range.
    * When activeCoverageHubs is provided, suppresses inland false positives inside active terrestrial receivers.
    */
-  getEstimatedFlights(liveIcaoSet, nowMs = Date.now(), activeCoverageHubs = null) {
-    const estimated = [];
+  getEstimatedFlights(liveIcaoSet, nowMs = Date.now(), activeCoverageHubs = null, options = {}) {
+    const routeEstimated = [];
+    const headingEstimated = [];
+    const maxHeadingEstimates = Number.isFinite(options?.maxHeadingEstimates)
+      ? Math.max(0, options.maxHeadingEstimates)
+      : 150;
     const hasCoverageMask = Array.isArray(activeCoverageHubs) && activeCoverageHubs.length > 0;
 
     for (const [icao24, entry] of this.anchors.entries()) {
@@ -505,7 +510,7 @@ export class OceanicEstimator {
           const flownKm = haversineKm(orig.lat, orig.lon, step.lat, step.lon);
           const progress = Math.max(0.02, Math.min(0.98, flownKm / (flownKm + step.remainingKm || totalRouteKm)));
 
-          estimated.push({
+          routeEstimated.push({
             ...f,
             lat: step.lat,
             lon: step.lon,
@@ -540,7 +545,7 @@ export class OceanicEstimator {
         if (entry.routeState === 'idle') {
           this._enqueueRouteLookup(icao24, f.callsign, true);
         }
-        estimated.push({
+        headingEstimated.push({
           ...f,
           lat: step.lat,
           lon: step.lon,
@@ -560,7 +565,12 @@ export class OceanicEstimator {
       }
     }
 
-    return estimated;
+    if (headingEstimated.length > maxHeadingEstimates) {
+      headingEstimated.sort((a, b) => (a.estimatedAgeSec || 0) - (b.estimatedAgeSec || 0));
+      headingEstimated.length = maxHeadingEstimates;
+    }
+
+    return routeEstimated.concat(headingEstimated);
   }
 
   getStats() {

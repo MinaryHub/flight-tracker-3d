@@ -149,6 +149,22 @@
           </div>
           <button type="button" class="icon-close-btn" id="close-list-btn" aria-label="Close">×</button>
         </div>
+        <div class="list-controls-bar">
+          <select id="list-sort-select" class="list-select" aria-label="Sort flights">
+            <option value="nearest" data-i18n="listSortNearest">Nearest</option>
+            <option value="alt_desc" data-i18n="listSortAlt">Altitude ↓</option>
+            <option value="speed_desc" data-i18n="listSortSpeed">Speed ↓</option>
+            <option value="callsign" data-i18n="listSortCallsign">Callsign</option>
+          </select>
+          <select id="list-alt-filter" class="list-select" aria-label="Filter altitude">
+            <option value="all" data-i18n="listAltAll">All Alt</option>
+            <option value="low" data-i18n="listAltLow">&lt; 15k ft</option>
+            <option value="mid" data-i18n="listAltMid">15k–28k ft</option>
+            <option value="high" data-i18n="listAltHigh">28k+ ft</option>
+            <option value="vertical" data-i18n="listAltVertical">Climb/Desc</option>
+          </select>
+          <button type="button" id="list-watch-only-btn" class="list-watch-btn" data-i18n="listWatchOnly" data-i18n-title="listWatchOnlyTitle" title="Show watched flights only">★ Watch</button>
+        </div>
         <div class="flight-list" id="flight-list-container"></div>
       </section>
 
@@ -271,6 +287,7 @@
         <div class="detail-actions">
           <button type="button" class="primary-btn" id="follow-flight-btn" data-i18n="followBtn">Follow</button>
           <button type="button" class="secondary-btn" id="center-flight-btn" data-i18n="centerBtn">Center</button>
+          <button type="button" class="secondary-btn" id="watch-flight-btn" data-i18n="watchBtn" data-i18n-title="watchTitle" title="Pin this flight to Watchlist">Watch</button>
           <button type="button" class="secondary-btn" id="share-flight-btn" data-i18n="shareBtn" data-i18n-title="shareTitle" title="Copy shareable tracking link">Share</button>
         </div>
       </section>
@@ -306,6 +323,12 @@
         <div class="airport-flights-header">
           <span data-i18n="airportFlightsHeader">Linked & Nearby Flights (180 km)</span>
           <strong id="airport-flights-count">0</strong>
+        </div>
+        <div class="apt-filter-bar" role="group" aria-label="Airport flight direction filter">
+          <button type="button" class="apt-filter-btn active" data-apt-filter="all" data-i18n="aptFilterAll">All</button>
+          <button type="button" class="apt-filter-btn" data-apt-filter="arr" data-i18n="aptFilterArr">ARR</button>
+          <button type="button" class="apt-filter-btn" data-apt-filter="dep" data-i18n="aptFilterDep">DEP</button>
+          <button type="button" class="apt-filter-btn" data-apt-filter="near" data-i18n="aptFilterNear">Near</button>
         </div>
         <div class="flight-list" id="airport-flights-list"></div>
       </section>

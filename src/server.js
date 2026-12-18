@@ -185,6 +185,55 @@ function filterFlights(flights, searchQuery) {
   );
 }
 
+/**
+ * Strip null/false, client-derivable duplicate units, and detail-only avionics from /api/flights list payloads.
+ * Full fields remain cached in snapshotCache for search and /api/flights/:icao24 detail fallback.
+ */
+export function compactFlightForList(f) {
+  if (!f || typeof f !== 'object') return f;
+  const out = {};
+  const icao = f.icao24 != null ? String(f.icao24) : null;
+  if (icao !== null) out.icao24 = icao;
+  if (f.callsign != null) out.callsign = f.callsign;
+  if (f.lat != null) out.lat = f.lat;
+  if (f.lon != null) out.lon = f.lon;
+  if (f.altitudeFt != null) out.altitudeFt = f.altitudeFt;
+  if (f.speedKts != null) out.speedKts = f.speedKts;
+  if (f.heading != null) out.heading = f.heading;
+  if (f.source != null) out.source = f.source;
+  if (f.lastContact != null) out.lastContact = f.lastContact;
+
+  if (f.iataFlight) out.iataFlight = f.iataFlight;
+  if (f.airlineName) out.airlineName = f.airlineName;
+  if (f.aircraftType && f.aircraftType !== 'ADS-B') out.aircraftType = f.aircraftType;
+  if (f.registration && (!icao || f.registration.toUpperCase() !== icao.toUpperCase())) {
+    out.registration = f.registration;
+  }
+  if (f.squawk && f.squawk !== '----') out.squawk = f.squawk;
+  if (f.verticalRateFpm) out.verticalRateFpm = f.verticalRateFpm;
+  if (f.onGround === true) out.onGround = true;
+  if (f.category) out.category = f.category;
+  if (f.emergency) out.emergency = f.emergency;
+  if (f.isMilitary === true) out.isMilitary = true;
+  if (f.source === 'opensky' && f.originCountry) out.originCountry = f.originCountry;
+
+  if (f.estimated === true) {
+    out.estimated = true;
+    if (f.estimateBasis) out.estimateBasis = f.estimateBasis;
+    if (f.estimatedAgeSec != null) out.estimatedAgeSec = f.estimatedAgeSec;
+    if (f.lastLiveLat != null) out.lastLiveLat = f.lastLiveLat;
+    if (f.lastLiveLon != null) out.lastLiveLon = f.lastLiveLon;
+    if (f.lastLiveAt != null) out.lastLiveAt = f.lastLiveAt;
+  }
+  if (f.origin) out.origin = f.origin;
+  if (f.destination) out.destination = f.destination;
+  if (f.originCoords) out.originCoords = f.originCoords;
+  if (f.destCoords) out.destCoords = f.destCoords;
+  if (f.progress != null) out.progress = f.progress;
+
+  return out;
+}
+
 export function createRequestHandler(options = {}) {
   const serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
   const adsbClient = options.adsbClient || new LiveAdsbClient({ serverless });
@@ -210,6 +259,13 @@ export function createRequestHandler(options = {}) {
     windowMs: 60_000,
     max: options.metarRateLimitPerMin ?? 40
   });
+  const cronSecret = String(options.cronSecret ?? process.env.CRON_SECRET ?? '').trim();
+  const cronLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: options.cronRateLimitPerMin ?? 2
+  });
+  const cronMinIntervalMs = Number(options.cronMinIntervalMs ?? (options.adsbClient ? 0 : 20_000));
+  let lastCronHarvestMs = 0;
 
   // Pre-serialized + pre-gzipped response cache for /api/flights (eliminates redundant JSON.stringify + gzip under load)
   const snapshotCache = new Map(); // cacheKey -> { at, payload, jsonBuf, gzipBuf }
@@ -309,10 +365,12 @@ export function createRequestHandler(options = {}) {
 
       if (includeEstimated && provider !== 'adsbfi') {
         const liveSet = new Set(result.flights.map((f) => f.icao24));
-        const activeHubs = typeof adsbClient.getActiveCoverageHubs === 'function'
-          ? adsbClient.getActiveCoverageHubs()
-          : null;
-        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs);
+        const activeHubs = typeof adsbClient.getCoverageMaskHubs === 'function'
+          ? adsbClient.getCoverageMaskHubs()
+          : (typeof adsbClient.getActiveCoverageHubs === 'function'
+            ? adsbClient.getActiveCoverageHubs()
+            : null);
+        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs, { maxHeadingEstimates: 120 });
         estimatedCount = estimated.length;
         if (estimatedCount > 0) {
           combinedFlights = [...result.flights, ...estimated];
@@ -326,6 +384,11 @@ export function createRequestHandler(options = {}) {
             batchRes = await adsbClient.inFlightServerlessBatch.catch(() => null);
           }
           if (batchRes?.leasedByOther) return;
+          if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
+            Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 20_000) {
+            oceanicEstimator.lastBackgroundLookupMs = Date.now();
+            await oceanicEstimator.flushLookupsBatch(2).catch(() => {});
+          }
           await persistServerlessState(false);
         };
         if (typeof scheduleBackground === 'function') {
@@ -447,6 +510,11 @@ export function createRequestHandler(options = {}) {
           const wantSpecial = Date.now() - (adsbClient.lastSpecialFeedMs || 0) >= 60_000;
           const hRes = await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: 3, includeSpecial: wantSpecial });
           if (!hRes?.leasedByOther) {
+            if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
+              Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 20_000) {
+              oceanicEstimator.lastBackgroundLookupMs = Date.now();
+              await oceanicEstimator.flushLookupsBatch(2).catch(() => {});
+            }
             await persistServerlessState(false);
           }
         });
@@ -461,9 +529,13 @@ export function createRequestHandler(options = {}) {
 
     const work = (async () => {
       const payload = await resolveLiveFlights(params, scheduleBackground);
-      const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+      const listPayload = {
+        ...payload,
+        flights: Array.isArray(payload.flights) ? payload.flights.map(compactFlightForList) : []
+      };
+      const jsonBuf = Buffer.from(JSON.stringify(listPayload), 'utf8');
       const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
-      const entry = { at: Date.now(), payload, jsonBuf, gzipBuf };
+      const entry = { at: Date.now(), payload: listPayload, fullPayload: payload, jsonBuf, gzipBuf };
       // Only cache healthy snapshots so outage states & recovery stay instantaneous
       if (snapshotCacheMs > 0 && payload.ok) {
         snapshotCache.set(cacheKey, entry);
@@ -502,9 +574,13 @@ export function createRequestHandler(options = {}) {
         { provider: 'adsbfi', lat: latQ, lon: lonQ, dist: distQ, includeEstimated: false, focus: Boolean(params.focus) },
         scheduleBackground
       );
-      const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+      const listPayload = {
+        ...payload,
+        flights: Array.isArray(payload.flights) ? payload.flights.map(compactFlightForList) : []
+      };
+      const jsonBuf = Buffer.from(JSON.stringify(listPayload), 'utf8');
       const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
-      const entry = { at: Date.now(), payload, jsonBuf, gzipBuf };
+      const entry = { at: Date.now(), payload: listPayload, fullPayload: payload, jsonBuf, gzipBuf };
       if (snapshotCacheMs > 0 && payload.ok) {
         if (snapshotCache.size >= 40) {
           const oldest = snapshotCache.keys().next().value;
@@ -575,6 +651,37 @@ export function createRequestHandler(options = {}) {
       }
 
       if (pathname === '/api/cron/harvest') {
+        if (cronSecret) {
+          const authHeader = String(req.headers?.authorization || '');
+          const keyParam = String(reqUrl.searchParams.get('key') || '');
+          if (authHeader !== `Bearer ${cronSecret}` && keyParam !== cronSecret) {
+            return sendJson(req, res, 401, { ok: false, error: 'Unauthorized cron request' });
+          }
+        }
+        const rl = cronLimiter(ip);
+        if (!rl.allowed) {
+          serverStats.rateLimitedCount++;
+          return sendJson(
+            req,
+            res,
+            429,
+            { ok: false, rateLimited: true, error: 'Cron harvest rate limit exceeded' },
+            { 'Retry-After': String(rl.retryAfterSec) }
+          );
+        }
+        const nowCron = Date.now();
+        if (!cronSecret && cronMinIntervalMs > 0 && lastCronHarvestMs > 0 && nowCron - lastCronHarvestMs < cronMinIntervalMs) {
+          const retryAfterSec = Math.max(1, Math.ceil((cronMinIntervalMs - (nowCron - lastCronHarvestMs)) / 1000));
+          return sendJson(
+            req,
+            res,
+            429,
+            { ok: false, rateLimited: true, error: 'Cron harvest cooldown active' },
+            { 'Retry-After': String(retryAfterSec) }
+          );
+        }
+        lastCronHarvestMs = nowCron;
+
         await ensureHydrated();
         const pairs = Math.max(1, Math.min(10, Number(reqUrl.searchParams.get('pairs') || 6)));
         let openSkyRefreshed = false;
@@ -668,15 +775,15 @@ export function createRequestHandler(options = {}) {
           return sendPreEncoded(req, res, 200, entry);
         }
 
-        const payload = entry.payload;
-        const filtered = filterFlights(payload.flights, q);
+        const sourcePayload = entry.fullPayload || entry.payload;
+        const filtered = filterFlights(sourcePayload.flights, q).map(compactFlightForList);
         return sendJson(req, res, 200, {
-          ...payload,
+          ...entry.payload,
           count: filtered.length,
-          totalCount: payload.flights.length,
+          totalCount: sourcePayload.flights.length,
           flights: filtered
         }, {
-          'Cache-Control': payload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10' : 'no-store'
+          'Cache-Control': sourcePayload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10' : 'no-store'
         });
       }
 
@@ -713,7 +820,7 @@ export function createRequestHandler(options = {}) {
         }
 
         const snapEntry = await getCachedGlobalSnapshot({ provider, includeEstimated: true }, scheduleBackground);
-        const payload = snapEntry.payload;
+        const payload = snapEntry.fullPayload || snapEntry.payload;
         const flight = payload.flights.find((f) => f.icao24 === icao24);
         if (!flight) {
           return sendJson(req, res, 404, { error: 'Flight not found', icao24 });

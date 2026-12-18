@@ -1435,5 +1435,103 @@ body.light-theme .hover-tooltip {
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
 }
 
+/* List Sort / Altitude Filter / Watchlist Controls */
+.list-controls-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+  padding: 0 0 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 8px;
+}
+
+.list-select,
+.list-watch-btn {
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 34, 58, 0.72);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.list-select:focus,
+.list-watch-btn:focus-visible {
+  outline: none;
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.list-watch-btn {
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.list-watch-btn.active {
+  background: rgba(251, 191, 36, 0.2);
+  border-color: rgba(251, 191, 36, 0.65);
+  color: #fde047;
+}
+
+.watch-star-badge {
+  color: #fbbf24;
+  font-size: 11px;
+  margin-left: 4px;
+}
+
+.secondary-btn.watch-active {
+  background: rgba(251, 191, 36, 0.2);
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fde047;
+}
+
+.apt-filter-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.apt-filter-btn {
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 34, 58, 0.68);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.apt-filter-btn.active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--accent-sky);
+}
+
+body.light-theme .list-select,
+body.light-theme .list-watch-btn,
+body.light-theme .apt-filter-btn {
+  background: rgba(241, 245, 249, 0.92);
+  color: var(--text-primary);
+}
+
+body.light-theme .list-watch-btn.active,
+body.light-theme .secondary-btn.watch-active {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(217, 119, 6, 0.6);
+  color: #b45309;
+}
+
+body.light-theme .apt-filter-btn.active {
+  background: rgba(2, 132, 199, 0.16);
+  border-color: rgba(2, 132, 199, 0.55);
+  color: #0369a1;
+}
+
+
 
 

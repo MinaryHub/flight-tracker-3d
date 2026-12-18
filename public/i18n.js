@@ -190,6 +190,26 @@ export const I18N_DICTIONARY = {
     airportFlightsEmpty: 'No live flights within 180 km of this airport.<br/>Switch to Nearby mode or zoom in.',
     aptArrival: 'ARR',
     aptDeparture: 'DEP',
+    aptFilterAll: 'All',
+    aptFilterArr: 'ARR',
+    aptFilterDep: 'DEP',
+    aptFilterNear: 'Near',
+
+    // Watchlist & List Controls
+    watchBtn: 'Watch',
+    watchingBtn: '★ Watching',
+    watchTitle: 'Pin this flight to Watchlist',
+    listSortNearest: 'Nearest',
+    listSortAlt: 'Altitude ↓',
+    listSortSpeed: 'Speed ↓',
+    listSortCallsign: 'Callsign',
+    listAltAll: 'All Alt',
+    listAltLow: '< 15k ft',
+    listAltMid: '15k–28k ft',
+    listAltHigh: '28k+ ft',
+    listAltVertical: 'Climb/Desc',
+    listWatchOnly: '★ Watch',
+    listWatchOnlyTitle: 'Show watched flights only',
 
     // Globe Canvas Tags
     globeLastSeen: 'Last ADS-B',
@@ -396,6 +416,26 @@ export const I18N_DICTIONARY = {
     airportFlightsEmpty: '현재 이 공항 반경 180km 내 수신 항공기가 없습니다.<br/>상단에서 주변 모드를 누르거나 지도를 확대해 보세요.',
     aptArrival: '도착',
     aptDeparture: '출발',
+    aptFilterAll: '전체',
+    aptFilterArr: '도착',
+    aptFilterDep: '출발',
+    aptFilterNear: '주변',
+
+    // Watchlist & List Controls
+    watchBtn: '관심 등록',
+    watchingBtn: '★ 관심 등록됨',
+    watchTitle: '관심 편명 목록에 고정',
+    listSortNearest: '가까운 순',
+    listSortAlt: '고도 높은 순',
+    listSortSpeed: '속도 빠른 순',
+    listSortCallsign: '편명 순',
+    listAltAll: '전체 고도',
+    listAltLow: '저고도 <15k',
+    listAltMid: '중고도 15–28k',
+    listAltHigh: '고고도 28k+',
+    listAltVertical: '상승·하강',
+    listWatchOnly: '★ 관심',
+    listWatchOnlyTitle: '관심 등록 항공기만 보기',
 
     // Globe Canvas Tags
     globeLastSeen: '마지막 수신',
