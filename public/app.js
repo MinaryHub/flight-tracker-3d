@@ -62,7 +62,11 @@ const state = {
   blends: new Map(),
   selectedTrackTimer: null,
   eventSource: null,
-  pollTimer: null
+  pollTimer: null,
+  rateLimitUntilMs: 0,
+  singleTrackRateLimitUntilMs: 0,
+  lastCameraFocusMs: 0,
+  lastLocalBucket: null
 };
 
 function apiUrl(path) {
@@ -119,6 +123,19 @@ const initZoom = Number.isFinite(Number(urlParams.get('zoom'))) && urlParams.has
   ? Math.max(0.85, Math.min(150, Number(urlParams.get('zoom'))))
   : 1.55;
 
+function hasLocalCoverageInState(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Array.isArray(state.rawFlights)) return false;
+  let nearby = 0;
+  for (let i = 0; i < state.rawFlights.length; i++) {
+    const f = state.rawFlights[i];
+    if (!f || f.estimated) continue;
+    if (Math.abs(f.lat - lat) <= 4.5 && Math.abs(f.lon - lon) <= 5.5) {
+      if (++nearby >= 3) return true;
+    }
+  }
+  return false;
+}
+
 const globe = new Globe3D(canvas, {
   initialLat: initLat,
   initialLon: initLon,
@@ -131,8 +148,23 @@ const globe = new Globe3D(canvas, {
   lang: getLang(),
   onCameraSettled: () => {
     if (!state.backendAvailable) return;
+    if (Date.now() < state.rateLimitUntilMs) return;
     clearTimeout(cameraFetchTimer);
-    cameraFetchTimer = setTimeout(() => fetchBackendOnce({ focus: true }), 250);
+    if (state.provider === 'adsbfi') {
+      const normLon = ((((globe.targetLon + 180) % 360) + 360) % 360) - 180;
+      const bucket = `${Math.round(globe.targetLat)}:${Math.round(normLon)}`;
+      if (bucket === state.lastLocalBucket) return;
+      state.lastLocalBucket = bucket;
+      cameraFetchTimer = setTimeout(() => fetchBackendOnce({ focus: true }), 450);
+      return;
+    }
+    const sp = state.lastScanProgress;
+    const scanComplete = Boolean(sp && sp.completed >= sp.total);
+    if (scanComplete || hasLocalCoverageInState(globe.targetLat, globe.targetLon)) {
+      return;
+    }
+    if (Date.now() - state.lastCameraFocusMs < 3000) return;
+    cameraFetchTimer = setTimeout(() => fetchBackendOnce({ focus: true }), 500);
   },
   onSelectFlight: (flight) => {
     if (flight) {
@@ -410,10 +442,16 @@ function stopSelectedTracker() {
 
 async function pollSelectedFlightHighFreq(icao24) {
   if (!state.backendAvailable || document.hidden || state.selectedIcao !== icao24) return;
+  if (Date.now() < state.singleTrackRateLimitUntilMs) return;
   const cur = state.rawFlights.find((item) => item.icao24 === icao24);
   if (cur && cur.estimated) return;
   try {
-    const res = await fetch(apiUrl(`/api/flights/${encodeURIComponent(icao24)}?live=1`), { cache: 'no-store' });
+    const res = await fetch(apiUrl(`/api/flights/${encodeURIComponent(icao24)}?live=1`));
+    if (res.status === 429) {
+      const retrySec = Math.max(5, Number(res.headers?.get?.('retry-after')) || 20);
+      state.singleTrackRateLimitUntilMs = Date.now() + retrySec * 1000;
+      return;
+    }
     if (!res.ok || state.selectedIcao !== icao24) return;
     const data = await res.json();
     const fresh = data?.flight;
@@ -450,9 +488,10 @@ function startSelectedTracker(icao24) {
   stopSelectedTracker();
   if (!icao24 || !state.backendAvailable) return;
   pollSelectedFlightHighFreq(icao24);
+  const jitterMs = Math.round(5500 + Math.random() * 1000);
   state.selectedTrackTimer = setInterval(() => {
     pollSelectedFlightHighFreq(icao24);
-  }, 4500);
+  }, jitterMs);
 }
 
 function selectFlight(icao24, fly = true) {
@@ -725,8 +764,11 @@ async function fetchFlightEnrichment(flight) {
   try {
     let data = null;
     if (state.backendAvailable) {
-      const qs = new URLSearchParams({ callsign: flight.callsign || '' });
-      const res = await fetch(apiUrl(`/api/enrich/${encodeURIComponent(icao)}?${qs.toString()}`));
+      const cleanCall = String(flight.callsign || '').trim().toUpperCase();
+      const enrichPath = cleanCall
+        ? `/api/enrich/${encodeURIComponent(icao)}?callsign=${encodeURIComponent(cleanCall)}`
+        : `/api/enrich/${encodeURIComponent(icao)}`;
+      const res = await fetch(apiUrl(enrichPath));
       if (res.ok) data = await res.json();
     } else {
       // Static GitHub Pages fallback: query CORS-open adsbdb.com + hexdb.io directly
@@ -1342,27 +1384,44 @@ function startBackendReconnectLoop(immediate = false) {
 }
 
 async function fetchBackendOnce({ focus = false, isBootstrap = false } = {}) {
+  if (!isBootstrap && Date.now() < state.rateLimitUntilMs) {
+    return { ok: false, status: 429, rateLimited: true };
+  }
   const reqSeq = ++flightsRequestSeq;
-  const lat = Number(globe.targetLat.toFixed(3));
-  const lon = Number(((((globe.targetLon + 180) % 360) + 360) % 360 - 180).toFixed(3));
+  const normLon = ((((globe.targetLon + 180) % 360) + 360) % 360) - 180;
   const qs = new URLSearchParams({
     provider: state.provider,
-    lat: String(lat),
-    lon: String(lon),
     estimated: state.showEstimated ? '1' : '0'
   });
-  if (focus) qs.set('focus', '1');
+  if (state.provider === 'adsbfi') {
+    qs.set('lat', String(Math.round(globe.targetLat)));
+    qs.set('lon', String(Math.round(normLon)));
+  } else if (focus) {
+    qs.set('lat', String(Math.round(globe.targetLat / 4) * 4));
+    qs.set('lon', String(Math.round(normLon / 4) * 4));
+    qs.set('focus', '1');
+    state.lastCameraFocusMs = Date.now();
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), isBootstrap ? 8000 : 15000);
   try {
-    const res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), {
-      cache: 'no-store',
-      signal: controller.signal
-    });
+    const fetchOpts = focus
+      ? { cache: 'no-store', signal: controller.signal }
+      : { signal: controller.signal };
+    const res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), fetchOpts);
     if (!res.ok) {
       if (isBootstrap) return { ok: false, status: res.status };
       if (reqSeq < flightsRequestSeq) return { ok: false, stale: true };
+      if (res.status === 429) {
+        const retrySec = Math.max(5, Number(res.headers?.get?.('retry-after')) || 15);
+        state.rateLimitUntilMs = Date.now() + retrySec * 1000;
+        if (state.rawFlights.length > 0) {
+          return { ok: false, status: 429, rateLimited: true };
+        }
+        handleLivePayload({ ok: false, waking: true, error: t('errBackendHttp', { status: 429 }) });
+        return { ok: false, status: 429, rateLimited: true };
+      }
       if (res.status === 502 || res.status === 503 || res.status === 504) {
         handleLivePayload({ ok: false, waking: true, error: t('noticeWakingBackend') });
         return { ok: false, status: res.status };
@@ -1409,12 +1468,16 @@ async function fetchDirectOnce(force = false) {
 }
 
 function getAdaptivePollIntervalMs() {
-  if (document.hidden) return 15_000;
-  const sp = state.lastScanProgress;
-  if (state.activeSource === 'adsb-global' && sp && sp.completed < sp.total) {
-    return 4_000;
+  const nowMs = Date.now();
+  if (state.rateLimitUntilMs > nowMs) {
+    return Math.max(4_000, state.rateLimitUntilMs - nowMs + 500);
   }
-  return 6_000;
+  if (document.hidden) return 60_000;
+  const sp = state.lastScanProgress;
+  const base = (state.activeSource === 'adsb-global' && sp && sp.completed < sp.total)
+    ? 4_000
+    : 6_000;
+  return Math.round(base * (0.9 + Math.random() * 0.2));
 }
 
 function startBackendPolling(fetchImmediately = true) {
@@ -1502,8 +1565,13 @@ function bindUI() {
   refreshBtn.addEventListener('click', () => connectLiveFeed(true));
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !state.backendAvailable && state.backendWaking) {
+    if (document.hidden) return;
+    if (!state.backendAvailable && state.backendWaking) {
       startBackendReconnectLoop(true);
+      return;
+    }
+    if (state.backendAvailable && performance.now() - state.lastSyncMs > 6000 && Date.now() >= state.rateLimitUntilMs) {
+      fetchBackendOnce();
     }
   });
 
@@ -1618,16 +1686,22 @@ function bindUI() {
   }
   updateCategoryFilterUI();
 
-  // Region camera presets — immediately fetch live planes around the new region too
+  // Region camera presets — only fetch immediately if local area lacks coverage
   document.querySelectorAll('#region-presets .chip-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('#region-presets .chip-btn').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       state.followSelected = false;
       globe.setFollowSelected(false);
-      globe.flyTo(Number(btn.dataset.lat), Number(btn.dataset.lon), Number(btn.dataset.zoom));
+      const targetLat = Number(btn.dataset.lat);
+      const targetLon = Number(btn.dataset.lon);
+      globe.flyTo(targetLat, targetLon, Number(btn.dataset.zoom));
       if (state.backendAvailable) {
-        setTimeout(() => fetchBackendOnce({ focus: true }), 120);
+        const sp = state.lastScanProgress;
+        const scanComplete = Boolean(sp && sp.completed >= sp.total);
+        if (state.provider === 'adsbfi' || (!scanComplete && !hasLocalCoverageInState(targetLat, targetLon))) {
+          setTimeout(() => fetchBackendOnce({ focus: true }), 120);
+        }
       } else if (state.provider === 'adsbfi' || state.activeSource === 'adsbfi') {
         setTimeout(() => connectLiveFeed(true), 120);
       }

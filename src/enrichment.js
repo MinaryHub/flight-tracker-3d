@@ -3,7 +3,8 @@ const HEXDB_BASE = 'https://hexdb.io/api/v1';
 const PLANESPOTTERS_BASE = 'https://api.planespotters.net/pub/photos/hex';
 const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/knoxxr/flight-tracker-3d)';
 
-const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes positive cache
+const NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes negative cache
 const MAX_CACHE_ENTRIES = 3000;
 const MAX_CONCURRENT_LOOKUPS = 2;
 const MIN_LOOKUP_SPACING_MS = 350;
@@ -93,17 +94,33 @@ export class AircraftEnrichmentService {
     this.activeLookups = 0;
     this.waitQueue = [];
     this.lastUpstreamAt = 0;
-    this.stats = { cacheHits: 0, dedupHits: 0, upstreamCalls: 0, droppedOverload: 0 };
+    this.providerBackoffUntil = { adsbdb: 0, hexdb: 0, planespotters: 0 };
+    this.stats = { cacheHits: 0, dedupHits: 0, upstreamCalls: 0, droppedOverload: 0, backoffSkips: 0 };
   }
 
   getStats() {
+    const now = Date.now();
     return {
       cacheSize: this.cache.size,
       airportCacheSize: this.airportCache.size,
       activeLookups: this.activeLookups,
       queuedLookups: this.waitQueue.length,
-      ...this.stats
+      ...this.stats,
+      backoffActive: {
+        adsbdb: now < this.providerBackoffUntil.adsbdb,
+        hexdb: now < this.providerBackoffUntil.hexdb,
+        planespotters: now < this.providerBackoffUntil.planespotters
+      }
     };
+  }
+
+  _markProviderBackoff(provider, res) {
+    const raw = res?.headers?.get?.('retry-after');
+    const sec = Number(raw);
+    const backoffMs = (Number.isFinite(sec) && sec > 0)
+      ? Math.max(30_000, Math.min(300_000, Math.round(sec * 1000)))
+      : 60_000;
+    this.providerBackoffUntil[provider] = Date.now() + backoffMs;
   }
 
   _acquireSlot() {
@@ -132,31 +149,38 @@ export class AircraftEnrichmentService {
   _getCached(key) {
     const hit = this.cache.get(key);
     if (!hit) return null;
-    if (Date.now() - hit.at > CACHE_TTL_MS) {
+    if (Date.now() - hit.at > (hit.ttlMs || CACHE_TTL_MS)) {
       this.cache.delete(key);
       return null;
     }
     return hit.value;
   }
 
-  _setCached(key, value) {
+  _setCached(key, value, ttlMs = CACHE_TTL_MS) {
     if (this.cache.size >= MAX_CACHE_ENTRIES) {
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey) this.cache.delete(oldestKey);
     }
-    this.cache.set(key, { value, at: Date.now() });
+    this.cache.set(key, { value, at: Date.now(), ttlMs });
   }
 
   async _lookupHexDbAirport(icao) {
     const code = String(icao || '').trim().toUpperCase();
     if (!code) return null;
     if (this.airportCache.has(code)) return this.airportCache.get(code);
+    if (Date.now() < this.providerBackoffUntil.hexdb) {
+      this.stats.backoffSkips++;
+      return { iata: code, icao: code, name: code, city: null, country: null, countryIso: null, lat: null, lon: null };
+    }
     try {
       const res = await fetch(`${HEXDB_BASE}/airport/icao/${encodeURIComponent(code)}`, {
         headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
         signal: AbortSignal.timeout(4000)
       });
-      if (!res.ok) return { iata: code, icao: code, name: code, city: null, country: null, countryIso: null, lat: null, lon: null };
+      if (!res.ok) {
+        if (res.status === 429 || res.status === 403) this._markProviderBackoff('hexdb', res);
+        return { iata: code, icao: code, name: code, city: null, country: null, countryIso: null, lat: null, lon: null };
+      }
       const ap = await res.json();
       const normalized = {
         iata: ap.iata || ap.icao || code,
@@ -219,142 +243,184 @@ export class AircraftEnrichmentService {
       let aircraft = null;
       let flightroute = null;
       let photo = null;
+      let hitBackoff = false;
 
-    // 1) Primary: adsbdb.com for aircraft specs, owner, photo, AND live callsign route
-    try {
-      const url = cleanCall && cleanCall !== cleanHex
-        ? `${ADSBDB_BASE}/aircraft/${encodeURIComponent(cleanHex)}?callsign=${encodeURIComponent(cleanCall)}`
-        : `${ADSBDB_BASE}/aircraft/${encodeURIComponent(cleanHex)}`;
+      // 1) Primary: adsbdb.com for aircraft specs, owner, photo, AND live callsign route
+      if (Date.now() < this.providerBackoffUntil.adsbdb) {
+        this.stats.backoffSkips++;
+        hitBackoff = true;
+      } else {
+        try {
+          const url = cleanCall && cleanCall !== cleanHex
+            ? `${ADSBDB_BASE}/aircraft/${encodeURIComponent(cleanHex)}?callsign=${encodeURIComponent(cleanCall)}`
+            : `${ADSBDB_BASE}/aircraft/${encodeURIComponent(cleanHex)}`;
 
-      const res = await fetch(url, {
-        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-        signal: AbortSignal.timeout(5500)
-      });
-      if (res.ok) {
-        const json = await res.json();
-        const parsed = parseAdsbDbResponse(json);
-        if (parsed) {
-          aircraft = parsed.aircraft;
-          flightroute = parsed.flightroute;
-          if (aircraft?.photoUrl || aircraft?.photoThumbUrl) {
-            photo = {
-              url: aircraft.photoUrl || aircraft.photoThumbUrl,
-              thumbnailUrl: aircraft.photoThumbUrl || aircraft.photoUrl,
-              credit: 'adsbdb / PlaneBase',
-              link: null
-            };
-          }
-        }
-      }
-    } catch {
-      // Optional enrichment failure is non-fatal
-    }
-
-    // 2) Fallback route lookup on adsbdb /callsign endpoint
-    if (!flightroute && cleanCall && cleanCall !== cleanHex) {
-      try {
-        const res = await fetch(`${ADSBDB_BASE}/callsign/${encodeURIComponent(cleanCall)}`, {
-          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-          signal: AbortSignal.timeout(4500)
-        });
-        if (res.ok) {
-          const json = await res.json();
-          const parsed = parseAdsbDbResponse(json);
-          if (parsed?.flightroute) flightroute = parsed.flightroute;
-        }
-      } catch {
-        // Ignore
-      }
-    }
-
-    // 3) Secondary fallback: hexdb.io route + airport coordinates (catches flights missing from adsbdb)
-    if (!flightroute && cleanCall && cleanCall !== cleanHex) {
-      try {
-        const candidates = [cleanCall];
-        // Also try unpadded numeric suffix (e.g. KAL081 -> KAL81)
-        const unpadded = cleanCall.replace(/^([A-Z]{3})0+(\d+)/, '$1$2');
-        if (unpadded !== cleanCall) candidates.push(unpadded);
-
-        for (const cand of candidates) {
-          const res = await fetch(`${HEXDB_BASE}/route/icao/${encodeURIComponent(cand)}`, {
+          const res = await fetch(url, {
             headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-            signal: AbortSignal.timeout(4500)
+            signal: AbortSignal.timeout(5500)
           });
           if (res.ok) {
             const json = await res.json();
-            const parsedRoute = parseHexDbRoute(json?.route);
-            if (parsedRoute) {
-              const [origin, destination] = await Promise.all([
-                this._lookupHexDbAirport(parsedRoute.originIcao),
-                this._lookupHexDbAirport(parsedRoute.destinationIcao)
-              ]);
-              flightroute = {
-                callsignIata: null,
-                airline: null,
-                origin,
-                destination,
-                source: 'hexdb'
-              };
-              break;
+            const parsed = parseAdsbDbResponse(json);
+            if (parsed) {
+              aircraft = parsed.aircraft;
+              flightroute = parsed.flightroute;
+              if (aircraft?.photoUrl || aircraft?.photoThumbUrl) {
+                photo = {
+                  url: aircraft.photoUrl || aircraft.photoThumbUrl,
+                  thumbnailUrl: aircraft.photoThumbUrl || aircraft.photoUrl,
+                  credit: 'adsbdb / PlaneBase',
+                  link: null
+                };
+              }
             }
+          } else if (res.status === 429 || res.status === 403) {
+            this._markProviderBackoff('adsbdb', res);
+            hitBackoff = true;
           }
+        } catch {
+          // Optional enrichment failure is non-fatal
         }
-      } catch {
-        // Ignore
       }
-    }
 
-    // 4) Secondary fallback: hexdb.io aircraft registry when adsbdb lacks the hex
-    if (!aircraft) {
-      try {
-        const res = await fetch(`${HEXDB_BASE}/aircraft/${encodeURIComponent(cleanHex)}`, {
-          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-          signal: AbortSignal.timeout(4500)
-        });
-        if (res.ok) {
-          const ac = await res.json();
-          if (ac && (ac.Type || ac.Manufacturer || ac.RegisteredOwners || ac.Registration)) {
-            aircraft = {
-              type: ac.Type || null,
-              icaoType: ac.ICAOTypeCode || null,
-              manufacturer: ac.Manufacturer || null,
-              registration: ac.Registration || null,
-              owner: ac.RegisteredOwners || null,
-              ownerCountry: null,
-              ownerCountryIso: null,
-              photoUrl: null,
-              photoThumbUrl: null
-            };
+      // 2) Fallback route lookup on adsbdb /callsign endpoint
+      if (!flightroute && cleanCall && cleanCall !== cleanHex) {
+        if (Date.now() < this.providerBackoffUntil.adsbdb) {
+          this.stats.backoffSkips++;
+          hitBackoff = true;
+        } else {
+          try {
+            const res = await fetch(`${ADSBDB_BASE}/callsign/${encodeURIComponent(cleanCall)}`, {
+              headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+              signal: AbortSignal.timeout(4500)
+            });
+            if (res.ok) {
+              const json = await res.json();
+              const parsed = parseAdsbDbResponse(json);
+              if (parsed?.flightroute) flightroute = parsed.flightroute;
+            } else if (res.status === 429 || res.status === 403) {
+              this._markProviderBackoff('adsbdb', res);
+              hitBackoff = true;
+            }
+          } catch {
+            // Ignore
           }
         }
-      } catch {
-        // Ignore
       }
-    }
 
-    // 5) Planespotters.net public photo API for real aircraft photo + photographer credit
-    if (!photo) {
-      try {
-        const res = await fetch(`${PLANESPOTTERS_BASE}/${encodeURIComponent(cleanHex.toLowerCase())}`, {
-          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
-          signal: AbortSignal.timeout(5000)
-        });
-        if (res.ok) {
-          const json = await res.json();
-          const p = Array.isArray(json?.photos) ? json.photos[0] : null;
-          if (p && (p.thumbnail_large?.src || p.thumbnail?.src)) {
-            photo = {
-              url: p.thumbnail_large?.src || p.thumbnail.src,
-              thumbnailUrl: p.thumbnail?.src || p.thumbnail_large.src,
-              credit: p.photographer ? `Photo: ${p.photographer} (Planespotters.net)` : 'Planespotters.net',
-              link: p.link || null
-            };
+      // 3) Secondary fallback: hexdb.io route + airport coordinates (catches flights missing from adsbdb)
+      if (!flightroute && cleanCall && cleanCall !== cleanHex) {
+        if (Date.now() < this.providerBackoffUntil.hexdb) {
+          this.stats.backoffSkips++;
+          hitBackoff = true;
+        } else {
+          try {
+            const candidates = [cleanCall];
+            // Also try unpadded numeric suffix (e.g. KAL081 -> KAL81)
+            const unpadded = cleanCall.replace(/^([A-Z]{3})0+(\d+)/, '$1$2');
+            if (unpadded !== cleanCall) candidates.push(unpadded);
+
+            for (const cand of candidates) {
+              const res = await fetch(`${HEXDB_BASE}/route/icao/${encodeURIComponent(cand)}`, {
+                headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+                signal: AbortSignal.timeout(4500)
+              });
+              if (res.ok) {
+                const json = await res.json();
+                const parsedRoute = parseHexDbRoute(json?.route);
+                if (parsedRoute) {
+                  const [origin, destination] = await Promise.all([
+                    this._lookupHexDbAirport(parsedRoute.originIcao),
+                    this._lookupHexDbAirport(parsedRoute.destinationIcao)
+                  ]);
+                  flightroute = {
+                    callsignIata: null,
+                    airline: null,
+                    origin,
+                    destination,
+                    source: 'hexdb'
+                  };
+                  break;
+                }
+              } else if (res.status === 429 || res.status === 403) {
+                this._markProviderBackoff('hexdb', res);
+                hitBackoff = true;
+                break;
+              }
+            }
+          } catch {
+            // Ignore
           }
         }
-      } catch {
-        // Ignore
       }
-    }
+
+      // 4) Secondary fallback: hexdb.io aircraft registry when adsbdb lacks the hex
+      if (!aircraft) {
+        if (Date.now() < this.providerBackoffUntil.hexdb) {
+          this.stats.backoffSkips++;
+          hitBackoff = true;
+        } else {
+          try {
+            const res = await fetch(`${HEXDB_BASE}/aircraft/${encodeURIComponent(cleanHex)}`, {
+              headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+              signal: AbortSignal.timeout(4500)
+            });
+            if (res.ok) {
+              const ac = await res.json();
+              if (ac && (ac.Type || ac.Manufacturer || ac.RegisteredOwners || ac.Registration)) {
+                aircraft = {
+                  type: ac.Type || null,
+                  icaoType: ac.ICAOTypeCode || null,
+                  manufacturer: ac.Manufacturer || null,
+                  registration: ac.Registration || null,
+                  owner: ac.RegisteredOwners || null,
+                  ownerCountry: null,
+                  ownerCountryIso: null,
+                  photoUrl: null,
+                  photoThumbUrl: null
+                };
+              }
+            } else if (res.status === 429 || res.status === 403) {
+              this._markProviderBackoff('hexdb', res);
+              hitBackoff = true;
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      }
+
+      // 5) Planespotters.net public photo API for real aircraft photo + photographer credit
+      if (!photo) {
+        if (Date.now() < this.providerBackoffUntil.planespotters) {
+          this.stats.backoffSkips++;
+          hitBackoff = true;
+        } else {
+          try {
+            const res = await fetch(`${PLANESPOTTERS_BASE}/${encodeURIComponent(cleanHex.toLowerCase())}`, {
+              headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+              signal: AbortSignal.timeout(5000)
+            });
+            if (res.ok) {
+              const json = await res.json();
+              const p = Array.isArray(json?.photos) ? json.photos[0] : null;
+              if (p && (p.thumbnail_large?.src || p.thumbnail?.src)) {
+                photo = {
+                  url: p.thumbnail_large?.src || p.thumbnail.src,
+                  thumbnailUrl: p.thumbnail?.src || p.thumbnail_large.src,
+                  credit: p.photographer ? `Photo: ${p.photographer} (Planespotters.net)` : 'Planespotters.net',
+                  link: p.link || null
+                };
+              }
+            } else if (res.status === 429 || res.status === 403) {
+              this._markProviderBackoff('planespotters', res);
+              hitBackoff = true;
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      }
 
       const result = {
         ok: Boolean(aircraft || flightroute || photo),
@@ -365,7 +431,15 @@ export class AircraftEnrichmentService {
         photo
       };
 
-      this._setCached(cacheKey, result);
+      if (result.ok) {
+        this._setCached(cacheKey, result, CACHE_TTL_MS);
+        return result;
+      }
+      if (hitBackoff) {
+        // Do not cache transient rate-limit misses so subsequent lookups recover immediately once backoff expires
+        return { ...result, rateLimited: true };
+      }
+      this._setCached(cacheKey, result, NEGATIVE_CACHE_TTL_MS);
       return result;
     } finally {
       this._releaseSlot();

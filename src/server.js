@@ -152,9 +152,12 @@ function sendJson(req, res, status, payload, extraHeaders = {}) {
 function sendPreEncoded(req, res, status, entry) {
   const useGzip = entry.gzipBuf && clientAcceptsGzip(req);
   const body = useGzip ? entry.gzipBuf : entry.jsonBuf;
+  const cacheControl = entry.payload?.ok
+    ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10'
+    : 'no-store';
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'public, max-age=2',
+    'Cache-Control': cacheControl,
     Vary: 'Accept-Encoding',
     ...CORS_HEADERS,
     'Content-Length': body.length
@@ -199,18 +202,29 @@ export function createRequestHandler(options = {}) {
     windowMs: 60_000,
     max: options.enrichRateLimitPerMin ?? 30
   });
+  const singleIcaoLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: options.singleIcaoRateLimitPerMin ?? 40
+  });
+  const metarLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: options.metarRateLimitPerMin ?? 40
+  });
 
   // Pre-serialized + pre-gzipped response cache for /api/flights (eliminates redundant JSON.stringify + gzip under load)
   const snapshotCache = new Map(); // cacheKey -> { at, payload, jsonBuf, gzipBuf }
   const inFlightSnapshots = new Map(); // cacheKey -> Promise
   const staticGzipCache = new Map(); // fullPath -> { mtimeMs, gzBuf }
   const metarCache = new Map(); // icao -> { at, data }
+  const metarInFlight = new Map(); // icao -> Promise
+  let metarBackoffUntilMs = 0;
   const metarFetcher = options.metarFetcher || null;
   const serverStats = { flightsRequests: 0, snapshotCacheHits: 0, rateLimitedCount: 0 };
 
   let hydratedOnce = false;
   let hydrationPromise = null;
-  let lastServerlessPersistMs = 0;
+  let lastWarmPersistMs = 0;
+  let lastOceanicPersistMs = 0;
 
   async function ensureHydrated() {
     if (!serverless || hydratedOnce) return;
@@ -229,12 +243,15 @@ export function createRequestHandler(options = {}) {
   async function persistServerlessState(force = false) {
     if (!serverless) return false;
     const now = Date.now();
-    if (!force && now - lastServerlessPersistMs < 25_000) return false;
-    lastServerlessPersistMs = now;
-    const results = await Promise.allSettled([
-      typeof adsbClient.saveWarmStartState === 'function' ? adsbClient.saveWarmStartState() : false,
-      typeof oceanicEstimator.savePersistedState === 'function' ? oceanicEstimator.savePersistedState() : false
-    ]);
+    const wantWarm = (force || now - lastWarmPersistMs >= 25_000) && typeof adsbClient.saveWarmStartState === 'function';
+    const wantOceanic = (force || now - lastOceanicPersistMs >= 60_000) && typeof oceanicEstimator.savePersistedState === 'function';
+    if (!wantWarm && !wantOceanic) return false;
+    if (wantWarm) lastWarmPersistMs = now;
+    if (wantOceanic) lastOceanicPersistMs = now;
+    const tasks = [];
+    if (wantWarm) tasks.push(adsbClient.saveWarmStartState());
+    if (wantOceanic) tasks.push(oceanicEstimator.savePersistedState());
+    const results = await Promise.allSettled(tasks);
     return results.some((r) => r.status === 'fulfilled' && Boolean(r.value));
   }
 
@@ -304,10 +321,12 @@ export function createRequestHandler(options = {}) {
 
       if (serverless) {
         const persistAfterHarvest = async () => {
+          let batchRes = null;
           if (adsbClient.inFlightServerlessBatch) {
-            await adsbClient.inFlightServerlessBatch.catch(() => {});
+            batchRes = await adsbClient.inFlightServerlessBatch.catch(() => null);
           }
-          await persistServerlessState(Boolean(result.backgroundScheduled));
+          if (batchRes?.leasedByOther) return;
+          await persistServerlessState(false);
         };
         if (typeof scheduleBackground === 'function') {
           scheduleBackground(persistAfterHarvest);
@@ -348,37 +367,55 @@ export function createRequestHandler(options = {}) {
     if (cached && Date.now() - cached.at < 10 * 60_000) {
       return { ok: true, cached: true, metar: cached.data };
     }
-    try {
-      let parsed = null;
-      if (typeof metarFetcher === 'function') {
-        parsed = await metarFetcher(icao);
-      } else {
-        const res = await fetch(
-          `https://aviationweather.gov/api/data/metar?ids=${encodeURIComponent(icao)}&format=json`,
-          {
-            headers: { Accept: 'application/json', 'User-Agent': 'AeroGlobe3D/1.0' },
-            signal: AbortSignal.timeout(6000)
+    if (metarInFlight.has(icao)) {
+      return metarInFlight.get(icao);
+    }
+    if (Date.now() < metarBackoffUntilMs) {
+      return { ok: false, icao, rateLimited: true, error: 'METAR 기상 서버 요청 제한 대기 중' };
+    }
+
+    const work = (async () => {
+      try {
+        let parsed = null;
+        if (typeof metarFetcher === 'function') {
+          parsed = await metarFetcher(icao);
+        } else {
+          const res = await fetch(
+            `https://aviationweather.gov/api/data/metar?ids=${encodeURIComponent(icao)}&format=json`,
+            {
+              headers: { Accept: 'application/json', 'User-Agent': 'AeroGlobe3D/1.0' },
+              signal: AbortSignal.timeout(6000)
+            }
+          );
+          if (res.status === 429 || res.status === 403) {
+            metarBackoffUntilMs = Date.now() + 60_000;
+            return { ok: false, icao, rateLimited: true, error: 'METAR 기상 서버 요청 제한 대기 중' };
           }
-        );
-        if (res.ok) {
-          const arr = await res.json();
-          if (Array.isArray(arr) && arr.length > 0) {
-            parsed = parseMetarResponse(arr[0], icao);
+          if (res.ok) {
+            const arr = await res.json();
+            if (Array.isArray(arr) && arr.length > 0) {
+              parsed = parseMetarResponse(arr[0], icao);
+            }
           }
         }
+        if (!parsed) {
+          return { ok: false, icao, error: '현재 METAR 기상 정보를 수신할 수 없습니다' };
+        }
+        metarCache.set(icao, { at: Date.now(), data: parsed });
+        if (metarCache.size > 300) {
+          const oldest = metarCache.keys().next().value;
+          if (oldest) metarCache.delete(oldest);
+        }
+        return { ok: true, cached: false, metar: parsed };
+      } catch {
+        return { ok: false, icao, error: 'METAR 기상 서버 연결 시간 초과' };
       }
-      if (!parsed) {
-        return { ok: false, icao, error: '현재 METAR 기상 정보를 수신할 수 없습니다' };
-      }
-      metarCache.set(icao, { at: Date.now(), data: parsed });
-      if (metarCache.size > 300) {
-        const oldest = metarCache.keys().next().value;
-        if (oldest) metarCache.delete(oldest);
-      }
-      return { ok: true, cached: false, metar: parsed };
-    } catch {
-      return { ok: false, icao, error: 'METAR 기상 서버 연결 시간 초과' };
-    }
+    })().finally(() => {
+      metarInFlight.delete(icao);
+    });
+
+    metarInFlight.set(icao, work);
+    return work;
   }
 
   async function getCachedGlobalSnapshot(params, scheduleBackground = null) {
@@ -408,8 +445,10 @@ export function createRequestHandler(options = {}) {
         const lonVal = Number.isFinite(parsedLon) ? parsedLon : 126.44;
         scheduleBackground(async () => {
           const wantSpecial = Date.now() - (adsbClient.lastSpecialFeedMs || 0) >= 60_000;
-          await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: 3, includeSpecial: wantSpecial });
-          await persistServerlessState(true);
+          const hRes = await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: 3, includeSpecial: wantSpecial });
+          if (!hRes?.leasedByOther) {
+            await persistServerlessState(false);
+          }
         });
       }
       return hit;
@@ -435,6 +474,50 @@ export function createRequestHandler(options = {}) {
     });
 
     if (!focusBypass) inFlightSnapshots.set(cacheKey, work);
+    return work;
+  }
+
+  async function getCachedLocalSnapshot(params, scheduleBackground = null) {
+    const rawLat = Number(params.lat);
+    const rawLon = Number(params.lon);
+    const rawDist = Number(params.dist);
+    const latQ = Number.isFinite(rawLat) ? Math.round(rawLat / 2) * 2 : 38;
+    const lonQ = Number.isFinite(rawLon) ? Math.round(rawLon / 2) * 2 : 126;
+    const distQ = Number.isFinite(rawDist) ? Math.max(50, Math.min(250, Math.round(rawDist / 50) * 50)) : 250;
+    const cacheKey = `adsbfi:${latQ}:${lonQ}:${distQ}`;
+    const now = Date.now();
+
+    const hit = snapshotCache.get(cacheKey);
+    if (snapshotCacheMs > 0 && hit && now - hit.at < snapshotCacheMs) {
+      serverStats.snapshotCacheHits++;
+      return hit;
+    }
+    if (inFlightSnapshots.has(cacheKey)) {
+      serverStats.snapshotCacheHits++;
+      return inFlightSnapshots.get(cacheKey);
+    }
+
+    const work = (async () => {
+      const payload = await resolveLiveFlights(
+        { provider: 'adsbfi', lat: latQ, lon: lonQ, dist: distQ, includeEstimated: false, focus: Boolean(params.focus) },
+        scheduleBackground
+      );
+      const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+      const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
+      const entry = { at: Date.now(), payload, jsonBuf, gzipBuf };
+      if (snapshotCacheMs > 0 && payload.ok) {
+        if (snapshotCache.size >= 40) {
+          const oldest = snapshotCache.keys().next().value;
+          if (oldest) snapshotCache.delete(oldest);
+        }
+        snapshotCache.set(cacheKey, entry);
+      }
+      return entry;
+    })().finally(() => {
+      inFlightSnapshots.delete(cacheKey);
+    });
+
+    inFlightSnapshots.set(cacheKey, work);
     return work;
   }
 
@@ -509,7 +592,7 @@ export function createRequestHandler(options = {}) {
         }
 
         if (!openSkyRefreshed && typeof adsbClient.harvestServerlessBatch === 'function') {
-          harvestResult = await adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true });
+          harvestResult = await adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, bypassLease: true });
         }
         let routesResolved = 0;
         if (typeof oceanicEstimator.flushLookupsBatch === 'function') {
@@ -528,13 +611,28 @@ export function createRequestHandler(options = {}) {
       }
 
       if (pathname === '/api/airports') {
-        return sendJson(req, res, 200, { count: AIRPORTS.length, airports: AIRPORTS }, { 'Cache-Control': 'public, max-age=3600' });
+        return sendJson(req, res, 200, { count: AIRPORTS.length, airports: AIRPORTS }, {
+          'Cache-Control': 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400'
+        });
       }
 
       if (pathname === '/api/weather/metar') {
+        const rl = metarLimiter(ip);
+        if (!rl.allowed) {
+          serverStats.rateLimitedCount++;
+          return sendJson(
+            req,
+            res,
+            429,
+            { ok: false, rateLimited: true, error: '기상 조회 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.' },
+            { 'Retry-After': String(rl.retryAfterSec) }
+          );
+        }
         const code = reqUrl.searchParams.get('icao') || reqUrl.searchParams.get('iata') || '';
         const metarResult = await fetchAirportMetar(code);
-        return sendJson(req, res, 200, metarResult, { 'Cache-Control': 'public, max-age=300' });
+        return sendJson(req, res, 200, metarResult, {
+          'Cache-Control': metarResult.ok ? 'public, max-age=300, s-maxage=600, stale-while-revalidate=600' : 'no-store'
+        });
       }
 
       if (pathname === '/api/flights') {
@@ -561,23 +659,40 @@ export function createRequestHandler(options = {}) {
         const focusParam = reqUrl.searchParams.get('focus');
         const focus = focusParam === '1' || focusParam === 'true';
 
-        // Fast path: pre-serialized + pre-gzipped global snapshot shared across all concurrent visitors!
-        if (!q && provider !== 'adsbfi') {
-          const entry = await getCachedGlobalSnapshot({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
+        // Fast path: pre-serialized + pre-gzipped global/local snapshot shared across all concurrent visitors!
+        const entry = provider === 'adsbfi'
+          ? await getCachedLocalSnapshot({ lat, lon, dist, focus }, scheduleBackground)
+          : await getCachedGlobalSnapshot({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
+
+        if (!q) {
           return sendPreEncoded(req, res, 200, entry);
         }
 
-        const payload = await resolveLiveFlights({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
+        const payload = entry.payload;
         const filtered = filterFlights(payload.flights, q);
         return sendJson(req, res, 200, {
           ...payload,
           count: filtered.length,
           totalCount: payload.flights.length,
           flights: filtered
+        }, {
+          'Cache-Control': payload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10' : 'no-store'
         });
       }
 
       if (pathname.startsWith('/api/flights/')) {
+        const rl = singleIcaoLimiter(ip);
+        if (!rl.allowed) {
+          serverStats.rateLimitedCount++;
+          return sendJson(
+            req,
+            res,
+            429,
+            { ok: false, rateLimited: true, error: '개별 항공기 조회 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.' },
+            { 'Retry-After': String(rl.retryAfterSec) }
+          );
+        }
+
         const icao24 = decodeURIComponent(pathname.slice('/api/flights/'.length)).toLowerCase();
         const provider = reqUrl.searchParams.get('provider') || 'opensky';
         const wantLive = reqUrl.searchParams.get('live') === '1' || reqUrl.searchParams.get('live') === 'true';
@@ -593,11 +708,12 @@ export function createRequestHandler(options = {}) {
               cached: Boolean(liveRes.cached),
               flight: liveRes.flight,
               track: trackHistory.get(icao24) || []
-            }, { 'Cache-Control': 'public, max-age=2' });
+            }, { 'Cache-Control': 'public, max-age=3, s-maxage=5, stale-while-revalidate=10' });
           }
         }
 
-        const payload = await resolveLiveFlights({ provider, includeEstimated: true });
+        const snapEntry = await getCachedGlobalSnapshot({ provider, includeEstimated: true }, scheduleBackground);
+        const payload = snapEntry.payload;
         const flight = payload.flights.find((f) => f.icao24 === icao24);
         if (!flight) {
           return sendJson(req, res, 404, { error: 'Flight not found', icao24 });
@@ -607,7 +723,7 @@ export function createRequestHandler(options = {}) {
           highFreq: false,
           flight,
           track: trackHistory.get(icao24) || []
-        });
+        }, { 'Cache-Control': 'public, max-age=3, s-maxage=5, stale-while-revalidate=10' });
       }
 
       if (pathname.startsWith('/api/enrich/')) {
@@ -625,10 +741,31 @@ export function createRequestHandler(options = {}) {
         const icao24 = decodeURIComponent(pathname.slice('/api/enrich/'.length)).toLowerCase();
         const callsign = reqUrl.searchParams.get('callsign') || '';
         const info = await enrichmentService.lookup(icao24, callsign);
-        return sendJson(req, res, 200, info, { 'Cache-Control': 'public, max-age=300' });
+        const cacheHeader = info.ok
+          ? 'public, max-age=600, s-maxage=3600, stale-while-revalidate=86400'
+          : (info.rateLimited ? 'no-store' : 'public, max-age=60, s-maxage=120');
+        return sendJson(req, res, 200, info, { 'Cache-Control': cacheHeader });
       }
 
       if (pathname === '/api/stream') {
+        const rl = flightsLimiter(ip);
+        if (!rl.allowed) {
+          serverStats.rateLimitedCount++;
+          return sendJson(
+            req,
+            res,
+            429,
+            { ok: false, error: '스트림 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.' },
+            { 'Retry-After': String(rl.retryAfterSec) }
+          );
+        }
+        if (serverless) {
+          return sendJson(req, res, 503, { ok: false, error: 'SSE stream disabled on serverless; use /api/flights' });
+        }
+        if (sseClients.size >= 100) {
+          return sendJson(req, res, 503, { ok: false, error: 'Too many active stream clients' });
+        }
+
         const provider = reqUrl.searchParams.get('provider') || 'opensky';
         const lat = reqUrl.searchParams.get('lat');
         const lon = reqUrl.searchParams.get('lon');
@@ -652,14 +789,14 @@ export function createRequestHandler(options = {}) {
         const pushUpdate = async () => {
           if (res.writableEnded) return;
           try {
-            const payload = await resolveLiveFlights({
+            const snapEntry = await getCachedGlobalSnapshot({
               provider: client.provider,
               lat: client.lat,
               lon: client.lon,
               dist: client.dist,
               includeEstimated: client.includeEstimated
             });
-            res.write(`event: flights\ndata: ${JSON.stringify(payload)}\n\n`);
+            res.write(`event: flights\ndata: ${JSON.stringify(snapEntry.payload)}\n\n`);
           } catch {
             // Ignore transient write errors
           }

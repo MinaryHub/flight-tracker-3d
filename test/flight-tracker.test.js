@@ -7,7 +7,7 @@ import {
   LiveAdsbClient,
   GLOBAL_LIVE_HUBS
 } from '../src/opensky.js';
-import { parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
+import { AircraftEnrichmentService, parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
 import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../src/oceanic-estimator.js';
 import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from '../public/aviation-meta.js';
 import { I18N_DICTIONARY, getLang, setLang, t } from '../public/i18n.js';
@@ -1424,4 +1424,374 @@ test('30. Serverless authenticated fetchLiveFlights with empty cachedOpenSky run
     globalThis.fetch = origFetch;
   }
 });
+
+test('31. Multi-instance Redis distributed harvest lease blocks duplicate scans and follower syncs newer timestamps', async () => {
+  const origFetch = globalThis.fetch;
+  const redisStore = new Map();
+  let adsbCalls = 0;
+
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.startsWith('https://fake.upstash.io')) {
+        if (opts?.method === 'POST') {
+          const cmdArr = JSON.parse(opts.body);
+          const [cmd, key, val] = cmdArr;
+          if (cmd === 'SET') {
+            const hasNx = cmdArr.includes('NX');
+            if (hasNx && redisStore.has(key)) {
+              return { ok: true, status: 200, async json() { return { result: null }; } };
+            }
+            redisStore.set(key, val);
+            return { ok: true, status: 200, async json() { return { result: 'OK' }; } };
+          }
+        }
+        const key = decodeURIComponent(s.split('/get/')[1]);
+        return { ok: true, status: 200, async json() { return { result: redisStore.get(key) || null }; } };
+      }
+      if (s.includes('adsb.fi') || s.includes('adsb.lol')) {
+        adsbCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [{ hex: '71be50', flight: 'KAL050 ', lat: 37.9, lon: 127.1, alt_baro: 36000, gs: 480, track: 85 }]
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const clientA = new LiveAdsbClient({
+      serverless: true,
+      minProviderIntervalMs: 1,
+      upstashUrl: 'https://fake.upstash.io',
+      upstashToken: 'tok'
+    });
+    const resA = await clientA.harvestServerlessBatch({ pairs: 1, includeSpecial: false });
+    assert.equal(resA.leasedByOther, false);
+    assert.equal(clientA.distributedLeaseStats.acquired, 1);
+    assert.equal(adsbCalls, 2);
+    await clientA.saveWarmStartState();
+
+    // Instance B has stale cached 71be50, fails NX lease, makes 0 ADS-B calls, and updates 71be50 from Redis
+    const clientB = new LiveAdsbClient({
+      serverless: true,
+      minProviderIntervalMs: 1,
+      upstashUrl: 'https://fake.upstash.io',
+      upstashToken: 'tok'
+    });
+    clientB.hubFlights.set('71be50', {
+      fetchedAt: Date.now() - 60_000,
+      flight: { icao24: '71be50', callsign: 'KAL050', lat: 36.0, lon: 125.0, altitudeFt: 34000, speedKts: 470, heading: 80 }
+    });
+
+    const callsBeforeB = adsbCalls;
+    const resB = await clientB.harvestServerlessBatch({ pairs: 1, includeSpecial: false });
+    assert.equal(resB.leasedByOther, true);
+    assert.equal(resB.pairsCompleted, 0);
+    assert.equal(adsbCalls, callsBeforeB, 'Follower holding no lease must make 0 ADS-B calls');
+    assert.equal(clientB.distributedLeaseStats.skipped, 1);
+    assert.equal(clientB.distributedLeaseStats.followerSyncs, 1);
+
+    const updated = clientB.hubFlights.get('71be50');
+    assert.ok(updated);
+    assert.equal(updated.flight.lat, 37.9, 'Expected newer-wins importLiveState to overwrite stale coordinates');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('32. Global single-ICAO budget, adsb.lol spacing, single-ICAO limiter, and filtered /api/flights snapshot reuse', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    let singleUpstreamCalls = 0;
+    const lolTimestamps = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('api.adsb.lol')) {
+        lolTimestamps.push(Date.now());
+      }
+      if (s.includes('/icao/')) {
+        singleUpstreamCalls++;
+        const hex = s.split('/icao/')[1];
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [{ hex, flight: 'KAL060 ', lat: 37.4, lon: 126.9, alt_baro: 35000, gs: 465, track: 90 }]
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const client = new LiveAdsbClient({
+      serverless: true,
+      minProviderIntervalMs: 1,
+      singleIcaoMinIntervalMs: 1500
+    });
+    client.hubFlights.set('71be61', {
+      fetchedAt: Date.now() - 2000,
+      flight: { icao24: '71be61', callsign: 'KAL061', lat: 35.1, lon: 129.0, altitudeFt: 33000, speedKts: 450, heading: 180, speedMs: 230 }
+    });
+
+    const firstSingle = await client.fetchSingleAircraftLive('71be60');
+    assert.equal(firstSingle.ok, true);
+    assert.equal(singleUpstreamCalls, 1);
+
+    // Different hex immediately within 1500ms budget -> serves hub dead-reckon without upstream spike
+    const throttledSingle = await client.fetchSingleAircraftLive('71be61');
+    assert.equal(throttledSingle.ok, true);
+    assert.equal(throttledSingle.throttled, true);
+    assert.equal(singleUpstreamCalls, 1);
+    assert.equal(client.singleIcaoThrottledCount, 1);
+
+    // Verify adsb.lol spacing in _fetchJsonWithFailover
+    const spacingClient = new LiveAdsbClient({ minProviderIntervalMs: 40, singleIcaoMinIntervalMs: 0 });
+    spacingClient.lastAdsbLolCallMs = Date.now();
+    await spacingClient._fetchJsonWithFailover('/icao/71be62', 2000);
+    assert.equal(lolTimestamps.length >= 1, true);
+    assert.equal(spacingClient.lastAdsbLolCallMs > 0, true);
+
+    // Verify /api/flights?q=... snapshot reuse + s-maxage headers + /api/flights/:icao24 rate limit
+    globalThis.fetch = origFetch;
+    let globalUpstreamCalls = 0;
+    const mockFlights = [
+      { icao24: '71be60', callsign: 'KAL060', lat: 37.4, lon: 126.9, altitudeFt: 35000, speedKts: 465, heading: 90, onGround: false },
+      { icao24: '400b01', callsign: 'BAW010', lat: 51.5, lon: -0.4, altitudeFt: 36000, speedKts: 470, heading: 270, onGround: false }
+    ];
+    const mockAdsb = {
+      async fetchLiveFlights() {
+        globalUpstreamCalls++;
+        return { ok: true, source: 'adsb-global', updatedAt: Date.now(), totalRaw: 2, flights: mockFlights };
+      },
+      async fetchSingleAircraftLive(hex) {
+        return { ok: true, cached: false, flight: mockFlights[0] && hex === '71be60' ? mockFlights[0] : { ...mockFlights[0], icao24: hex } };
+      },
+      getStatus() {
+        return { authenticated: false };
+      }
+    };
+
+    const server = createAppServer({
+      adsbClient: mockAdsb,
+      snapshotCacheMs: 3000,
+      flightsRateLimitPerMin: 20,
+      singleIcaoRateLimitPerMin: 2
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const rAll = await fetch(`${baseUrl}/api/flights?estimated=1`);
+      assert.equal(rAll.status, 200);
+      assert.ok(rAll.headers.get('cache-control').includes('s-maxage=4'));
+
+      const rSearch = await fetch(`${baseUrl}/api/flights?estimated=1&q=KAL`);
+      assert.equal(rSearch.status, 200);
+      assert.ok(rSearch.headers.get('cache-control').includes('s-maxage=4'));
+      const jSearch = await rSearch.json();
+      assert.equal(jSearch.count, 1);
+      assert.equal(jSearch.totalCount, 2);
+      assert.equal(globalUpstreamCalls, 1, 'Filtered /api/flights?q= must reuse snapshotCache cleanly');
+
+      const s1 = await fetch(`${baseUrl}/api/flights/71be60?live=1`, { headers: { 'X-Forwarded-For': '7.7.7.7' } });
+      assert.equal(s1.status, 200);
+      assert.ok(s1.headers.get('cache-control').includes('s-maxage=5'));
+      const s2 = await fetch(`${baseUrl}/api/flights/71be60?live=1`, { headers: { 'X-Forwarded-For': '7.7.7.7' } });
+      assert.equal(s2.status, 200);
+      const s3 = await fetch(`${baseUrl}/api/flights/71be60?live=1`, { headers: { 'X-Forwarded-For': '7.7.7.7' } });
+      assert.equal(s3.status, 429);
+      assert.ok(Number(s3.headers.get('retry-after')) >= 1);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('33. Enrichment 429 per-provider backoff avoids caching rate-limited misses and METAR deduplicates parallel calls', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    let adsbdbCalls = 0;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('adsbdb.com')) {
+        adsbdbCalls++;
+        return { ok: false, status: 429, headers: new Headers({ 'Retry-After': '45' }) };
+      }
+      return { ok: false, status: 404, headers: new Headers() };
+    };
+
+    const enrichmentService = new AircraftEnrichmentService();
+    const miss1 = await enrichmentService.lookup('71be70', 'KAL070');
+    assert.equal(miss1.ok, false);
+    assert.equal(miss1.rateLimited, true);
+    assert.equal(adsbdbCalls, 1);
+    assert.equal(enrichmentService.getStats().backoffActive.adsbdb, true);
+
+    // Subsequent lookup for different aircraft must skip backed-off adsbdb
+    const miss2 = await enrichmentService.lookup('71be71', 'KAL071');
+    assert.equal(miss2.ok, false);
+    assert.equal(miss2.rateLimited, true);
+    assert.equal(adsbdbCalls, 1, 'Expected backed-off adsbdb not to be called again');
+    assert.equal(enrichmentService.getStats().backoffSkips >= 1, true);
+
+    // Rate-limited miss was not cached -> resetting backoff allows normal lookup & positive caching
+    enrichmentService.providerBackoffUntil.adsbdb = 0;
+    globalThis.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.startsWith('http://127.0.0.1')) {
+        return origFetch(url, opts);
+      }
+      if (s.includes('adsbdb.com')) {
+        adsbdbCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              response: {
+                aircraft: { icao_type: 'B789', registration: 'HL8080', type: 'Boeing 787-9', manufacturer: 'Boeing' },
+                flightroute: null
+              }
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, headers: new Headers() };
+    };
+
+    let metarCalls = 0;
+    const mockMetarFetcher = async (icao) => {
+      metarCalls++;
+      await new Promise((r) => setTimeout(r, 25));
+      return { icao, name: 'Incheon Intl', obsTime: '2026-12-18T00:00:00Z', tempC: 5, fltCat: 'VFR', rawOb: 'RKSI 000000Z' };
+    };
+
+    const mockAdsb = {
+      async fetchLiveFlights() { return { ok: true, source: 'opensky', updatedAt: Date.now(), flights: [] }; },
+      getStatus() { return { authenticated: false }; }
+    };
+    const server = createAppServer({
+      adsbClient: mockAdsb,
+      enrichmentService,
+      metarFetcher: mockMetarFetcher,
+      metarRateLimitPerMin: 20
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      // Positive enrich hit gets s-maxage=3600
+      const eOk = await fetch(`${baseUrl}/api/enrich/71be70?callsign=KAL070`);
+      assert.equal(eOk.status, 200);
+      assert.ok(eOk.headers.get('cache-control').includes('s-maxage=3600'));
+
+      // Rate-limited enrich gets no-store
+      enrichmentService.providerBackoffUntil = {
+        adsbdb: Date.now() + 60_000,
+        hexdb: Date.now() + 60_000,
+        planespotters: Date.now() + 60_000
+      };
+      const eRl = await fetch(`${baseUrl}/api/enrich/71be79?callsign=KAL079`);
+      assert.equal(eRl.status, 200);
+      assert.equal(eRl.headers.get('cache-control'), 'no-store');
+
+      // Concurrent METAR requests coalesce into 1 upstream fetch and carry s-maxage=600
+      const metarResponses = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          fetch(`${baseUrl}/api/weather/metar?icao=RKSI`, { headers: { 'X-Forwarded-For': `10.1.0.${i}` } })
+        )
+      );
+      assert.equal(metarCalls, 1, 'Expected 5 parallel METAR requests to deduplicate into 1 upstream fetch');
+      for (const mr of metarResponses) {
+        assert.equal(mr.status, 200);
+        assert.ok(mr.headers.get('cache-control').includes('s-maxage=600'));
+      }
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('34. fetchViewportImmediate uses primary-with-failover and enforces global viewportCooldownMs', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    let fiCalls = 0;
+    let lolCalls = 0;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('adsb.fi')) {
+        fiCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ac: [{ hex: '400c01', flight: 'BAW100 ', lat: 51.5, lon: -0.4, alt_baro: 35000, gs: 460, track: 270 }] };
+          }
+        };
+      }
+      if (s.includes('adsb.lol')) {
+        lolCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ac: [{ hex: 'a00c02', flight: 'DAL200 ', lat: 40.7, lon: -74.0, alt_baro: 32000, gs: 440, track: 250 }] };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1, viewportCooldownMs: 4000 });
+    // Part A: adsb.fi succeeds -> 0 calls to adsb.lol
+    const countA = await client.fetchViewportImmediate(51.5, -0.5);
+    assert.equal(countA, 1);
+    assert.equal(fiCalls, 1);
+    assert.equal(lolCalls, 0, 'Expected adsb.lol not to be called when adsb.fi succeeds');
+
+    // Part C: global viewportCooldownMs blocks rapid storm across continents
+    assert.equal(client.needsViewportFetch(-33.9, 151.2), false, 'Expected global viewportCooldownMs to pause rapid cross-region focus storms');
+
+    // Part B: when adsb.fi returns 429, fetchViewportImmediate fails over cleanly to adsb.lol
+    fiCalls = 0;
+    lolCalls = 0;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('adsb.fi')) {
+        fiCalls++;
+        return { ok: false, status: 429, headers: new Headers(), async text() { return 'rate limited'; } };
+      }
+      if (s.includes('adsb.lol')) {
+        lolCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ac: [{ hex: 'a00c02', flight: 'DAL200 ', lat: 40.7, lon: -74.0, alt_baro: 32000, gs: 440, track: 250 }] };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const countB = await client.fetchViewportImmediate(40.7, -74.0);
+    assert.equal(countB, 1);
+    assert.equal(fiCalls, 1);
+    assert.equal(lolCalls, 1, 'Expected automatic failover to adsb.lol on adsb.fi 429');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 

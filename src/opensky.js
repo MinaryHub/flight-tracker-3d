@@ -10,6 +10,7 @@ const ADSBLOL_BASE_URL = 'https://api.adsb.lol/v2';
 const FLYITALY_GLOBAL_URL = 'https://api.flyitalyadsb.com/v2/lat/0/lon/0/dist/20040';
 const UPSTASH_WARMSTART_KEY = 'aeroglobe:live_warmstart:v1';
 const UPSTASH_OPENSKY_KEY = 'aeroglobe:opensky_global:v1';
+const UPSTASH_HARVEST_LOCK_KEY = 'aeroglobe:lock:harvest:v1';
 const MAX_WARMSTART_FLIGHTS = 4500;
 
 const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/MinaryHub/flight-tracker-3d)';
@@ -421,15 +422,19 @@ export class LiveAdsbClient {
 
     // Strict global upstream rate guard (<= 1 req / 1.2s per provider regardless of visitor count)
     this.minProviderIntervalMs = Number(options.minProviderIntervalMs || 1200);
+    this.viewportCooldownMs = Number(options.viewportCooldownMs ?? (this.minProviderIntervalMs >= 100 ? 4000 : 0));
     this.lastAdsbFiCallMs = 0;
     this.lastAdsbLolCallMs = 0;
     this.adsbFiBackoffUntilMs = 0;
     this.adsbLolBackoffUntilMs = 0;
     this.upstreamCallCounts = { opensky: 0, flyitaly: 0, adsbfi: 0, adsblol: 0, singleIcao: 0, special: 0 };
 
-    // Selected-aircraft high-frequency live tracker (4s per-ICAO cache + in-flight dedup)
+    // Selected-aircraft high-frequency live tracker (5s per-ICAO cache + in-flight dedup + global upstream budget)
     this.singleAircraftCache = new Map(); // icao24 -> { at, flight }
     this.singleAircraftInFlight = new Map(); // icao24 -> Promise
+    this.singleIcaoMinIntervalMs = Number(options.singleIcaoMinIntervalMs ?? (this.minProviderIntervalMs >= 100 ? 1500 : 0));
+    this.lastSingleIcaoUpstreamMs = 0;
+    this.singleIcaoThrottledCount = 0;
 
     // Global special feeds (adsb.lol /v2/mil & /v2/sqk/7700,7600,7500)
     this.specialFeedTimer = null;
@@ -452,6 +457,10 @@ export class LiveAdsbClient {
     this.lastServerlessHarvestMs = 0;
     this.inFlightServerlessBatch = null;
     this.lastSpecialFeedMs = 0;
+    this.instanceId = Math.random().toString(36).slice(2, 10);
+    this.harvestLeaseTtlSec = Number(options.harvestLeaseTtlSec || 14);
+    this.lastFollowerRedisSyncMs = 0;
+    this.distributedLeaseStats = { acquired: 0, skipped: 0, followerSyncs: 0 };
 
     this.diagnostics = {
       opensky: { status: 'idle', count: 0, error: null, at: null },
@@ -864,6 +873,15 @@ export class LiveAdsbClient {
     }
   }
 
+  _computeBackoffMs(res, defaultMs = 60_000) {
+    const raw = res?.headers?.get?.('retry-after');
+    const sec = Number(raw);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.max(30_000, Math.min(300_000, Math.round(sec * 1000)));
+    }
+    return defaultMs;
+  }
+
   async fetchAdsbFi(lat = 37.46, lon = 126.44, distNm = 250) {
     const now = Date.now();
     if (now < this.adsbFiBackoffUntilMs) {
@@ -886,7 +904,7 @@ export class LiveAdsbClient {
       if (!res.ok) {
         const msg = `adsb.fi HTTP ${res.status}`;
         if (res.status === 429 || res.status === 403) {
-          this.adsbFiBackoffUntilMs = Date.now() + 60_000;
+          this.adsbFiBackoffUntilMs = Date.now() + this._computeBackoffMs(res, 60_000);
         }
         this.diagnostics.adsbfi = { status: `HTTP ${res.status}`, count: 0, error: msg, at: new Date().toISOString() };
         return { ok: false, source: 'adsbfi', error: msg, flights: [] };
@@ -932,7 +950,7 @@ export class LiveAdsbClient {
       if (!res.ok) {
         const msg = `adsb.lol HTTP ${res.status}`;
         if (res.status === 429 || res.status === 403) {
-          this.adsbLolBackoffUntilMs = Date.now() + 60_000;
+          this.adsbLolBackoffUntilMs = Date.now() + this._computeBackoffMs(res, 60_000);
         }
         this.diagnostics.adsblol = { status: `HTTP ${res.status}`, count: 0, error: msg, at: new Date().toISOString() };
         return { ok: false, source: 'adsblol', error: msg, flights: [] };
@@ -1001,6 +1019,9 @@ export class LiveAdsbClient {
 
   needsViewportFetch(lat, lon, nowMs = Date.now()) {
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+    if (this.viewportCooldownMs > 0 && this.lastViewportFetchMs > 0 && nowMs - this.lastViewportFetchMs < this.viewportCooldownMs) {
+      return false;
+    }
     if (this.flyItalyKey && this.flyItalyGlobal && this.cachedFlyItaly.length > 0 &&
       nowMs - this.lastFlyItalySuccessMs < 90_000) {
       return false;
@@ -1051,18 +1072,20 @@ export class LiveAdsbClient {
     const bucketKey = this._viewportBucketKey(lat, lon);
 
     this.inFlightViewport = (async () => {
-      const waitFi = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbFiCallMs));
-      const waitLol = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbLolCallMs));
-      const [resFi, resLol] = await Promise.all([
-        (async () => {
-          if (waitFi > 0 && waitFi <= 1300) await new Promise((r) => setTimeout(r, waitFi + 2));
-          return this.fetchAdsbFi(lat, lon, 250);
-        })(),
-        (async () => {
-          if (waitLol > 0 && waitLol <= 1300) await new Promise((r) => setTimeout(r, waitLol + 2));
-          return this.fetchAdsbLol(lat, lon, 250);
-        })()
-      ]);
+      let resFi = { ok: false, skipped: true, flights: [] };
+      let resLol = { ok: false, skipped: true, flights: [] };
+
+      if (Date.now() >= (this.adsbFiBackoffUntilMs || 0)) {
+        const waitFi = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbFiCallMs));
+        if (waitFi > 0 && waitFi <= 1300) await new Promise((r) => setTimeout(r, waitFi + 2));
+        resFi = await this.fetchAdsbFi(lat, lon, 250);
+      }
+
+      if (!resFi.ok && Date.now() >= (this.adsbLolBackoffUntilMs || 0)) {
+        const waitLol = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbLolCallMs));
+        if (waitLol > 0 && waitLol <= 1300) await new Promise((r) => setTimeout(r, waitLol + 2));
+        resLol = await this.fetchAdsbLol(lat, lon, 250);
+      }
 
       const stamp = Date.now();
       if (resFi.ok || resLol.ok) {
@@ -1208,15 +1231,58 @@ export class LiveAdsbClient {
     return harvested;
   }
 
+  async tryAcquireHarvestLease(ttlSec = this.harvestLeaseTtlSec) {
+    if (!this.serverless || !this.upstashUrl || !this.upstashToken) return true;
+    try {
+      const ttl = Math.max(5, Math.round(Number(ttlSec) || 14));
+      const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.upstashToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(['SET', UPSTASH_HARVEST_LOCK_KEY, this.instanceId, 'NX', 'EX', ttl]),
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!res.ok) return true;
+      const json = await res.json();
+      if (json?.result === 'OK') {
+        this.distributedLeaseStats.acquired++;
+        return true;
+      }
+      if (json?.result === null || json?.result === undefined) {
+        this.distributedLeaseStats.skipped++;
+        return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
   /**
    * Bounded request-driven global ADS-B harvest for serverless runtimes (Vercel Fluid Compute).
    * Coalesces concurrent requests so visitor traffic never multiplies upstream API calls.
    */
-  async harvestServerlessBatch({ lat = 37.46, lon = 126.44, pairs = 2, includeSpecial = false } = {}) {
+  async harvestServerlessBatch({ lat = 37.46, lon = 126.44, pairs = 2, includeSpecial = false, bypassLease = false } = {}) {
     if (this.inFlightServerlessBatch) return this.inFlightServerlessBatch;
     const count = Math.max(1, Math.min(10, Number(pairs) || 1));
 
     this.inFlightServerlessBatch = (async () => {
+      if (!bypassLease && this.serverless && this.upstashUrl && this.upstashToken) {
+        const gotLease = await this.tryAcquireHarvestLease(this.harvestLeaseTtlSec);
+        if (!gotLease) {
+          await this.syncFromWarmStartIfStale(20_000);
+          this.lastServerlessHarvestMs = Date.now();
+          return {
+            pairsCompleted: 0,
+            totalHarvested: 0,
+            hubCount: this.hubFlights.size,
+            leasedByOther: true
+          };
+        }
+      }
+
       let totalHarvested = 0;
       let pairsCompleted = 0;
       const includeFocus = Number.isFinite(Number(lat)) && Number.isFinite(Number(lon)) &&
@@ -1242,7 +1308,7 @@ export class LiveAdsbClient {
       }
 
       this.lastServerlessHarvestMs = Date.now();
-      return { pairsCompleted, totalHarvested, hubCount: this.hubFlights.size };
+      return { pairsCompleted, totalHarvested, hubCount: this.hubFlights.size, leasedByOther: false };
     })().finally(() => {
       this.inFlightServerlessBatch = null;
     });
@@ -1289,13 +1355,11 @@ export class LiveAdsbClient {
       this._enqueueFocusAreaThrottled(lat, lon);
       let nearby = this._filterNearbyCached(lat, lon, distNm);
       if (nearby.length === 0) {
-        const [fi, lol] = await Promise.all([
-          this.fetchAdsbFi(lat, lon, distNm),
-          this.fetchAdsbLol(lat, lon, distNm)
-        ]);
-        if (lol.ok) this._mergeIntoHubCache(lol.flights);
-        if (fi.ok) this._mergeIntoHubCache(fi.flights);
-        nearby = this._filterNearbyCached(lat, lon, distNm);
+        const bucketKey = this._viewportBucketKey(lat, lon);
+        if (Date.now() - (this.viewportScans.get(bucketKey) || 0) >= 30_000) {
+          await this.fetchViewportImmediate(lat, lon);
+          nearby = this._filterNearbyCached(lat, lon, distNm);
+        }
       }
 
       if (nearby.length > 0 || this.hubFlights.size > 0) {
@@ -1327,7 +1391,8 @@ export class LiveAdsbClient {
     const hasOpenSkyAuth = Boolean((this.clientId && this.clientSecret) || (this.username && this.password));
     let globalRes = { ok: false, error: null, flights: [] };
     if (hasOpenSkyAuth && this.serverless && this.cachedOpenSky.length === 0) {
-      if (this.upstashUrl && this.upstashToken && Date.now() - this.lastOpenSkyRedisLoadMs >= 15_000) {
+      const openSkyRedisIntervalMs = Date.now() < this.openSkyBackoffUntilMs ? 60_000 : 15_000;
+      if (this.upstashUrl && this.upstashToken && Date.now() - this.lastOpenSkyRedisLoadMs >= openSkyRedisIntervalMs) {
         const redisHit = await this.loadOpenSkyFromRedis();
         if (redisHit && Array.isArray(redisHit.flights) && redisHit.flights.length > 0 &&
           Date.now() - redisHit.updatedAt < this.pollIntervalMs) {
@@ -1459,7 +1524,7 @@ export class LiveAdsbClient {
   /**
    * Restore recent live flights, active terrestrial coverage hubs, and scan cursor immediately on boot.
    */
-  importLiveState(data, nowMs = Date.now()) {
+  importLiveState(data, nowMs = Date.now(), { mergeOnly = false } = {}) {
     if (!data || !Array.isArray(data.flights)) return 0;
     const maxImportAgeMs = Math.max(this.hubRetentionMs, this.warmStartMaxAgeMs);
     let restored = 0;
@@ -1467,20 +1532,25 @@ export class LiveAdsbClient {
       if (!item?.icao24 || !item?.flight || typeof item.fetchedAt !== 'number') continue;
       const ageMs = nowMs - item.fetchedAt;
       if (ageMs < 0 || ageMs > maxImportAgeMs) continue;
-      if (!this.hubFlights.has(item.icao24)) {
+      const existing = this.hubFlights.get(item.icao24);
+      if (!existing || item.fetchedAt > existing.fetchedAt) {
         this.hubFlights.set(item.icao24, { flight: item.flight, fetchedAt: item.fetchedAt });
         restored++;
       }
     }
     if (Array.isArray(data.activeHubs)) {
       for (const h of data.activeHubs) {
-        if (h?.id && typeof h.lat === 'number' && typeof h.lon === 'number' && !this.activeHubCoverage.has(h.id)) {
-          this.activeHubCoverage.set(h.id, {
-            lat: h.lat,
-            lon: h.lon,
-            count: h.count || 3,
-            updatedAt: typeof h.updatedAt === 'number' ? h.updatedAt : nowMs
-          });
+        if (h?.id && typeof h.lat === 'number' && typeof h.lon === 'number') {
+          const incomingUpdatedAt = typeof h.updatedAt === 'number' ? h.updatedAt : nowMs;
+          const existingHub = this.activeHubCoverage.get(h.id);
+          if (!existingHub || incomingUpdatedAt > existingHub.updatedAt) {
+            this.activeHubCoverage.set(h.id, {
+              lat: h.lat,
+              lon: h.lon,
+              count: h.count || 3,
+              updatedAt: incomingUpdatedAt
+            });
+          }
         }
       }
     }
@@ -1492,11 +1562,13 @@ export class LiveAdsbClient {
     if (Number.isInteger(data.hubCursor) && data.hubCursor >= 0) {
       this.hubCursor = data.hubCursor % GLOBAL_LIVE_HUBS.length;
     }
-    this.warmRestoredCount = restored;
+    if (!mergeOnly) {
+      this.warmRestoredCount = restored;
+    }
     return restored;
   }
 
-  async loadWarmStartState() {
+  async loadWarmStartState({ mergeOnly = false } = {}) {
     if (this.upstashUrl && this.upstashToken) {
       try {
         const res = await fetch(`${this.upstashUrl.replace(/\/$/, '')}/get/${encodeURIComponent(UPSTASH_WARMSTART_KEY)}`, {
@@ -1506,7 +1578,7 @@ export class LiveAdsbClient {
         if (res.ok) {
           const json = await res.json();
           if (typeof json?.result === 'string' && json.result.length > 2) {
-            const n = this.importLiveState(JSON.parse(json.result));
+            const n = this.importLiveState(JSON.parse(json.result), Date.now(), { mergeOnly });
             if (n > 0) return n;
           }
         }
@@ -1518,13 +1590,23 @@ export class LiveAdsbClient {
       try {
         if (fs.existsSync(this.warmStartFile)) {
           const raw = fs.readFileSync(this.warmStartFile, 'utf8');
-          return this.importLiveState(JSON.parse(raw));
+          return this.importLiveState(JSON.parse(raw), Date.now(), { mergeOnly });
         }
       } catch {
         // Ignore corrupt/missing file
       }
     }
     return 0;
+  }
+
+  async syncFromWarmStartIfStale(minIntervalMs = 20_000) {
+    if (!this.upstashUrl || !this.upstashToken) return 0;
+    const now = Date.now();
+    if (now - this.lastFollowerRedisSyncMs < minIntervalMs) return 0;
+    this.lastFollowerRedisSyncMs = now;
+    const n = await this.loadWarmStartState({ mergeOnly: true });
+    this.distributedLeaseStats.followerSyncs++;
+    return n;
   }
 
   async saveWarmStartState() {
@@ -1615,6 +1697,12 @@ export class LiveAdsbClient {
           await new Promise((r) => setTimeout(r, Math.min(waitMs, 1200)));
         }
         this.lastAdsbFiCallMs = Date.now();
+      } else if (c.provider === 'adsblol') {
+        const waitMs = this.minProviderIntervalMs - (Date.now() - this.lastAdsbLolCallMs);
+        if (waitMs > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1200)));
+        }
+        this.lastAdsbLolCallMs = Date.now();
       }
       try {
         const res = await fetch(c.url, {
@@ -1624,8 +1712,9 @@ export class LiveAdsbClient {
         if (!res.ok) {
           lastErr = `${c.provider} HTTP ${res.status}`;
           if (res.status === 429 || res.status === 403) {
-            if (c.provider === 'adsblol') this.adsbLolBackoffUntilMs = Date.now() + 60_000;
-            else this.adsbFiBackoffUntilMs = Date.now() + 60_000;
+            const backoffMs = this._computeBackoffMs(res, 60_000);
+            if (c.provider === 'adsblol') this.adsbLolBackoffUntilMs = Date.now() + backoffMs;
+            else this.adsbFiBackoffUntilMs = Date.now() + backoffMs;
           }
           continue;
         }
@@ -1639,9 +1728,9 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Dedicated 4-second high-frequency live tracking for a single selected/followed aircraft.
+   * Dedicated 5-second high-frequency live tracking for a single selected/followed aircraft.
    * Uses adsb.lol /v2/icao/{hex} with automatic failover to adsb.fi /api/v2/icao/{hex}.
-   * Globally cached (4s TTL) and deduplicated so concurrent viewers of the same plane share 1 upstream call.
+   * Globally cached (5s TTL), deduplicated, and rate-guarded so concurrent viewers never burst upstream.
    */
   async fetchSingleAircraftLive(icao24) {
     const hex = String(icao24 || '').trim().toLowerCase();
@@ -1650,12 +1739,24 @@ export class LiveAdsbClient {
     }
     const now = Date.now();
     const cached = this.singleAircraftCache.get(hex);
-    if (cached && now - cached.at < 4000) {
+    if (cached && now - cached.at < 5000) {
       return { ok: Boolean(cached.flight), cached: true, flight: cached.flight };
     }
     if (this.singleAircraftInFlight.has(hex)) {
       return this.singleAircraftInFlight.get(hex);
     }
+
+    if (this.singleIcaoMinIntervalMs > 0 && this.lastSingleIcaoUpstreamMs > 0 &&
+      now - this.lastSingleIcaoUpstreamMs < this.singleIcaoMinIntervalMs) {
+      this.singleIcaoThrottledCount++;
+      const hubEntry = this.hubFlights.get(hex);
+      if (hubEntry && hubEntry.flight) {
+        const ageSec = Math.min(150, Math.max(0, (now - hubEntry.fetchedAt) / 1000));
+        return { ok: true, cached: true, throttled: true, flight: deadReckonFlight(hubEntry.flight, ageSec) };
+      }
+      return { ok: false, skipped: true, throttled: true, error: '단일 항공기 실시간 조회 속도 제한', flight: null };
+    }
+    this.lastSingleIcaoUpstreamMs = now;
 
     const work = (async () => {
       this.upstreamCallCounts.singleIcao++;
@@ -1801,6 +1902,8 @@ export class LiveAdsbClient {
         restoredOnBoot: this.warmRestoredCount,
         lastPersistAt: this.lastWarmPersistAt
       },
+      distributedLease: { ...this.distributedLeaseStats },
+      singleIcaoThrottledCount: this.singleIcaoThrottledCount,
       upstreamCallCounts: { ...this.upstreamCallCounts },
       backoffActive: {
         opensky: Date.now() < this.openSkyBackoffUntilMs,
