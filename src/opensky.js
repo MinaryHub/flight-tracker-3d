@@ -394,6 +394,7 @@ export class LiveAdsbClient {
     this.lastOpenSkySuccessMs = 0;
     this.lastOpenSkyRedisLoadMs = 0;
     this.openSkyBackoffUntilMs = 0;
+    this.openSkyTimeoutCount = 0;
     this.lastOpenSkyError = null;
     this.inFlightOpenSky = null;
     this.oauthToken = null;
@@ -498,7 +499,7 @@ export class LiveAdsbClient {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
           body,
-          signal: AbortSignal.timeout(6000)
+          signal: AbortSignal.timeout(4500)
         });
         if (!tokenRes.ok) {
           throw new Error(`OpenSky OAuth failed (HTTP ${tokenRes.status})`);
@@ -831,6 +832,7 @@ export class LiveAdsbClient {
       this.lastOpenSkySuccessMs = Date.now();
       this.lastOpenSkyError = null;
       this.openSkyBackoffUntilMs = 0;
+      this.openSkyTimeoutCount = 0;
       this.diagnostics.opensky = { status: 'HTTP 200', count: parsed.length, error: null, at: new Date().toISOString() };
 
       if (this.upstashUrl && this.upstashToken) {
@@ -854,7 +856,9 @@ export class LiveAdsbClient {
         ? 'OpenSky 응답 시간 초과'
         : (err?.message || 'OpenSky Network에 연결할 수 없습니다');
       this.lastOpenSkyError = msg;
-      this.openSkyBackoffUntilMs = Date.now() + 60_000;
+      this.openSkyTimeoutCount += 1;
+      const backoffMs = this.openSkyTimeoutCount >= 2 ? 900_000 : 300_000;
+      this.openSkyBackoffUntilMs = Date.now() + backoffMs;
       this.diagnostics.opensky = { status: 'ERROR', count: 0, error: msg, at: new Date().toISOString() };
       return { ok: false, source: 'opensky', error: msg, flights: [] };
     }
@@ -1138,29 +1142,42 @@ export class LiveAdsbClient {
   }
 
   async _harvestOnePair(focusCell = null) {
-    const cellA = focusCell
-      ? focusCell
-      : (this.priorityQueue.length > 0
-        ? this.priorityQueue.shift()
-        : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length]);
-    if (!focusCell && !cellA._priority) {
-      this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
+    const nowStart = Date.now();
+    const fiReady = nowStart >= (this.adsbFiBackoffUntilMs || 0);
+    const lolReady = nowStart >= (this.adsbLolBackoffUntilMs || 0);
+
+    let cellA = null;
+    if (fiReady) {
+      cellA = focusCell
+        ? focusCell
+        : (this.priorityQueue.length > 0
+          ? this.priorityQueue.shift()
+          : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length]);
+      if (!focusCell && !cellA._priority) {
+        this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
+      }
     }
 
-    const cellB = this.priorityQueue.length > 0
-      ? this.priorityQueue.shift()
-      : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length];
-    if (!cellB._priority) {
-      this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
+    let cellB = null;
+    if (lolReady) {
+      const usedFocusForB = !fiReady && Boolean(focusCell);
+      cellB = usedFocusForB
+        ? focusCell
+        : (this.priorityQueue.length > 0
+          ? this.priorityQueue.shift()
+          : GLOBAL_LIVE_HUBS[this.hubCursor % GLOBAL_LIVE_HUBS.length]);
+      if (!usedFocusForB && !cellB._priority) {
+        this.hubCursor = (this.hubCursor + 1) % GLOBAL_LIVE_HUBS.length;
+      }
     }
 
     const [resFi, resLol] = await Promise.all([
-      this.fetchAdsbFi(cellA.lat, cellA.lon, 250),
-      this.fetchAdsbLol(cellB.lat, cellB.lon, 250)
+      cellA ? this.fetchAdsbFi(cellA.lat, cellA.lon, 250) : Promise.resolve({ ok: false, skipped: true, flights: [] }),
+      cellB ? this.fetchAdsbLol(cellB.lat, cellB.lon, 250) : Promise.resolve({ ok: false, skipped: true, flights: [] })
     ]);
     const now = Date.now();
     let harvested = 0;
-    if (resFi.ok) {
+    if (cellA && resFi.ok) {
       this._mergeIntoHubCache(resFi.flights);
       harvested += resFi.flights.length;
       if (cellA.id) {
@@ -1169,8 +1186,12 @@ export class LiveAdsbClient {
           this.activeHubCoverage.set(cellA.id, { lat: cellA.lat, lon: cellA.lon, count: resFi.flights.length, updatedAt: now });
         }
       }
+    } else if (cellA && !resFi.ok && !resFi.skipped && cellA.id && this.priorityQueue.length < 8) {
+      if (!this.priorityQueue.some((c) => c.id === cellA.id)) {
+        this.priorityQueue.push({ ...cellA, _priority: true });
+      }
     }
-    if (resLol.ok) {
+    if (cellB && resLol.ok) {
       this._mergeIntoHubCache(resLol.flights);
       harvested += resLol.flights.length;
       if (cellB.id) {
@@ -1178,6 +1199,10 @@ export class LiveAdsbClient {
         if (resLol.flights.length >= 3) {
           this.activeHubCoverage.set(cellB.id, { lat: cellB.lat, lon: cellB.lon, count: resLol.flights.length, updatedAt: now });
         }
+      }
+    } else if (cellB && !resLol.ok && !resLol.skipped && cellB.id && this.priorityQueue.length < 8) {
+      if (!this.priorityQueue.some((c) => c.id === cellB.id)) {
+        this.priorityQueue.push({ ...cellB, _priority: true });
       }
     }
     return harvested;
@@ -1297,10 +1322,34 @@ export class LiveAdsbClient {
     }
 
     // Global mode priority 2: OpenSky Network single-request global
-    // Authenticated accounts fetch synchronously; anonymous cloud IPs refresh in background to avoid 7s timeout stalls!
+    // Authenticated serverless cold starts (cachedOpenSky empty) check Redis snapshot first and probe OpenSky
+    // in the background so cloud IP timeouts never stall /api/flights requests.
     const hasOpenSkyAuth = Boolean((this.clientId && this.clientSecret) || (this.username && this.password));
     let globalRes = { ok: false, error: null, flights: [] };
-    if (hasOpenSkyAuth || (this.cachedOpenSky.length > 0 && Date.now() - this.lastOpenSkySuccessMs < 90_000)) {
+    if (hasOpenSkyAuth && this.serverless && this.cachedOpenSky.length === 0) {
+      if (this.upstashUrl && this.upstashToken && Date.now() - this.lastOpenSkyRedisLoadMs >= 15_000) {
+        const redisHit = await this.loadOpenSkyFromRedis();
+        if (redisHit && Array.isArray(redisHit.flights) && redisHit.flights.length > 0 &&
+          Date.now() - redisHit.updatedAt < this.pollIntervalMs) {
+          const elapsedSec = (Date.now() - redisHit.updatedAt) / 1000;
+          return {
+            ok: true,
+            source: 'opensky',
+            cached: true,
+            updatedAt: redisHit.updatedAt,
+            flights: redisHit.flights.map((f) => deadReckonFlight(f, elapsedSec))
+          };
+        }
+      }
+      if (Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky) {
+        const runBg = () => this.fetchOpenSky({ scheduleBackground }).catch(() => {});
+        if (typeof scheduleBackground === 'function') {
+          scheduleBackground(runBg);
+        } else {
+          runBg();
+        }
+      }
+    } else if (hasOpenSkyAuth || (this.cachedOpenSky.length > 0 && Date.now() - this.lastOpenSkySuccessMs < 90_000)) {
       globalRes = await this.fetchOpenSky({ scheduleBackground });
       if (globalRes.ok && globalRes.flights.length > 0) {
         return globalRes;

@@ -498,7 +498,7 @@ export function createRequestHandler(options = {}) {
         let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0 };
 
         const hasOpenSkyAuth = Boolean((adsbClient.clientId && adsbClient.clientSecret) || (adsbClient.username && adsbClient.password));
-        if (hasOpenSkyAuth && typeof adsbClient.fetchOpenSky === 'function') {
+        if (hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function') {
           const osRes = await adsbClient.fetchOpenSky();
           if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
             openSkyRefreshed = true;

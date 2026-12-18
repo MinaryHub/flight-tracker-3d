@@ -1249,3 +1249,179 @@ test('Serverless Viewport-First focus=1 bypasses snapshotCache for uncovered con
     close();
   }
 });
+
+test('29. _harvestOnePair does not skip hubCursor during adsb.lol 429 backoff and re-queues 429 hub for adsb.fi', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+    client.adsbLolBackoffUntilMs = Date.now() + 60_000;
+    client.hubCursor = 0;
+
+    const fiQueries = [];
+    let lolCalls = 0;
+    const parsePointFromUrl = (urlStr) => {
+      const fiMatch = urlStr.match(/\/lat\/(-?\d+(?:\.\d+)?)\/lon\/(-?\d+(?:\.\d+)?)/);
+      if (fiMatch) return { lat: Number(fiMatch[1]), lon: Number(fiMatch[2]) };
+      const lolMatch = urlStr.match(/\/point\/(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)\//);
+      if (lolMatch) return { lat: Number(lolMatch[1]), lon: Number(lolMatch[2]) };
+      return null;
+    };
+
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('adsb.fi')) {
+        fiQueries.push(parsePointFromUrl(s));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [{ hex: '71be01', flight: 'KAL001 ', lat: 37.5, lon: 126.9, alt_baro: 32000, gs: 460, track: 90 }]
+            };
+          }
+        };
+      }
+      if (s.includes('adsb.lol')) {
+        lolCalls++;
+        return { ok: false, status: 429, headers: new Headers(), async text() { return 'rate limited'; } };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    // Part A: already backed-off adsb.lol -> only 1 hub cursor consumed
+    await client._harvestOnePair();
+    assert.equal(lolCalls, 0, 'Expected backed-off adsb.lol not to be called');
+    assert.equal(client.hubCursor, 1, 'Expected hubCursor to advance by 1 when adsb.lol is in backoff');
+    assert.equal(client.hubFlights.has('71be01'), true);
+
+    // Part B: fresh 429 from adsb.lol re-queues failed hub into priorityQueue and adsb.fi picks it up next
+    client.adsbLolBackoffUntilMs = 0;
+    client.lastAdsbFiCallMs = 0;
+    client.lastAdsbLolCallMs = 0;
+    client.hubCursor = 0;
+    client.priorityQueue = [];
+    fiQueries.length = 0;
+    let lolTarget = null;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('adsb.fi')) {
+        fiQueries.push(parsePointFromUrl(s));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [{ hex: '71be02', flight: 'KAL002 ', lat: 35.1, lon: 129.0, alt_baro: 28000, gs: 430, track: 180 }]
+            };
+          }
+        };
+      }
+      if (s.includes('adsb.lol')) {
+        lolTarget = parsePointFromUrl(s);
+        return { ok: false, status: 429, headers: new Headers(), async text() { return 'rate limited'; } };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    await client._harvestOnePair();
+    assert.equal(client.hubCursor, 2);
+    assert.equal(client.priorityQueue.length, 1);
+    assert.equal(client.priorityQueue[0]._priority, true);
+    assert.ok(lolTarget);
+    assert.equal(Math.abs(client.priorityQueue[0].lat - lolTarget.lat) < 0.1, true);
+
+    client.lastAdsbFiCallMs = 0;
+    client.lastAdsbLolCallMs = 0;
+    await client._harvestOnePair();
+    assert.equal(client.hubCursor, 2, 'Expected priorityQueue retry not to advance hubCursor');
+    assert.equal(client.priorityQueue.length, 0);
+    assert.equal(fiQueries.length, 2);
+    assert.equal(Math.abs(fiQueries[1].lat - lolTarget.lat) < 0.1, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('30. Serverless authenticated fetchLiveFlights with empty cachedOpenSky runs OpenSky in background and applies 5m->15m backoff', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const client = new LiveAdsbClient({
+      serverless: true,
+      clientId: 'cid',
+      clientSecret: 'csec',
+      minProviderIntervalMs: 1
+    });
+
+    let authCalls = 0;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('auth.opensky-network.org')) {
+        authCalls++;
+        await new Promise((r) => setTimeout(r, 150));
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (s.includes('adsb.fi')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [{ hex: '71be03', flight: 'KAL003 ', lat: 37.5, lon: 127.0, alt_baro: 31000, gs: 450, track: 90 }]
+            };
+          }
+        };
+      }
+      if (s.includes('adsb.lol')) {
+        return { ok: false, status: 429, headers: new Headers(), async text() { return 'rate limited'; } };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const scheduledPromises = [];
+    const scheduleBackground = (fn) => {
+      scheduledPromises.push(Promise.resolve().then(fn));
+    };
+
+    const t0 = Date.now();
+    const res = await client.fetchLiveFlights({
+      lat: 37.5,
+      lon: 127.0,
+      focusOnly: false,
+      scheduleBackground
+    });
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(elapsedMs < 110, true, `Expected non-blocking fast response, got ${elapsedMs}ms`);
+    assert.equal(res.ok, true);
+    assert.equal(res.flights.length >= 1, true);
+    assert.equal(scheduledPromises.length >= 1, true, 'Expected background tasks to be scheduled');
+    assert.equal(authCalls, 1, 'Expected OpenSky probe to start in background while fetchLiveFlights returned early');
+
+    const beforeFirstBackoff = Date.now();
+    await Promise.all(scheduledPromises);
+    assert.equal(client.openSkyTimeoutCount, 1);
+    assert.equal(client.openSkyBackoffUntilMs >= beforeFirstBackoff + 290_000, true, 'Expected ~5m first backoff');
+    assert.equal(client.openSkyBackoffUntilMs <= beforeFirstBackoff + 315_000, true);
+
+    // Simulate backoff expiry and second consecutive timeout -> 15m backoff
+    client.openSkyBackoffUntilMs = 0;
+    scheduledPromises.length = 0;
+    await client.fetchLiveFlights({
+      lat: 37.5,
+      lon: 127.0,
+      focusOnly: false,
+      scheduleBackground
+    });
+    assert.equal(authCalls, 2);
+    const beforeSecondBackoff = Date.now();
+    await Promise.all(scheduledPromises);
+    assert.equal(client.openSkyTimeoutCount, 2);
+    assert.equal(client.openSkyBackoffUntilMs >= beforeSecondBackoff + 890_000, true, 'Expected ~15m consecutive backoff');
+    assert.equal(client.openSkyBackoffUntilMs <= beforeSecondBackoff + 915_000, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
