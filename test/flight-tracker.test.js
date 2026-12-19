@@ -10,11 +10,17 @@ import {
 import { AircraftEnrichmentService, parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
 import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../src/oceanic-estimator.js';
 import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from '../public/aviation-meta.js';
-import { I18N_DICTIONARY, getLang, setLang, t } from '../public/i18n.js';
+import { I18N_DICTIONARY, getLang, setLang, t, applyDomTranslations } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
 import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient } from '../public/flight-engine.js';
 import { createAppServer, createRequestHandler, createIpRateLimiter, parseMetarResponse, compactFlightForList } from '../src/server.js';
 import { normalizeVercelRequestUrl, getVercelWaitUntil } from '../api/index.js';
+import {
+  buildAircraftOccupancyGrid,
+  countAircraftInBox,
+  getPlaceZoomPolicy,
+  selectPlaceLabelPlacement
+} from '../public/globe.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
   assert.equal(classifyAircraftIcon({ aircraftType: 'A388', callsign: 'UAE322' }).kind, 'super_heavy');
@@ -2001,6 +2007,92 @@ test('37. compactFlightForList slims /api/flights payloads while search and sing
     await new Promise((r) => server.close(r));
   }
 });
+
+test('38. #refresh-live-btn uses inline SVG (no U+21BB glyph) and applyDomTranslations localizes data-i18n-aria-label', async () => {
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const btnMatch = html.match(/<button[^>]*id="refresh-live-btn"[^>]*>([\s\S]*?)<\/button>/);
+  assert.ok(btnMatch, 'Expected #refresh-live-btn button in public/index.html');
+  assert.equal(btnMatch[0].includes('\u21bb'), false, 'Expected no broken U+21BB glyph in #refresh-live-btn');
+  assert.match(btnMatch[1], /<svg[^>]*class="refresh-icon"[^>]*>/, 'Expected inline SVG icon inside #refresh-live-btn');
+  assert.match(btnMatch[0], /data-i18n-aria-label="refreshAriaLabel"/, 'Expected data-i18n-aria-label on #refresh-live-btn');
+
+  // Verify applyDomTranslations updates aria-label in Korean & English
+  const origDocument = globalThis.document;
+  const origLang = getLang();
+  const attrs = { 'data-i18n-aria-label': 'refreshAriaLabel', 'aria-label': 'Refresh live ADS-B' };
+  const mockEl = {
+    getAttribute: (k) => attrs[k] ?? null,
+    setAttribute: (k, v) => { attrs[k] = v; }
+  };
+  globalThis.document = {
+    documentElement: { lang: 'en' },
+    title: '',
+    querySelectorAll: (sel) => (sel === '[data-i18n-aria-label]' ? [mockEl] : [])
+  };
+  try {
+    applyDomTranslations('ko');
+    assert.equal(attrs['aria-label'], '실시간 ADS-B 새로고침');
+    applyDomTranslations('en');
+    assert.equal(attrs['aria-label'], 'Refresh live ADS-B');
+  } finally {
+    globalThis.document = origDocument;
+    setLang(origLang);
+  }
+});
+
+test('39. Desktop CSS shifts bottom-right legend clear of open side panel without colliding with bottom-left bar at 1280px', async () => {
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /@media\s*\(min-width:\s*781px\)[\s\S]*body\.sheet-open\s+\.hud-bottom-right\s*\{[\s\S]*right:\s*372px;/);
+  assert.match(css, /@media\s*\(min-width:\s*1121px\)\s+and\s+\(max-width:\s*1480px\)[\s\S]*body\.sheet-open\s+\.hud-bottom-left\s*\{[\s\S]*max-width:/);
+  assert.match(css, /@media\s*\(min-width:\s*1121px\)\s+and\s+\(max-width:\s*1480px\)[\s\S]*body\.sheet-open\s+\.hud-bottom-right\s*\{[\s\S]*max-width:/);
+  assert.match(css, /\.refresh-icon\s*\{/);
+});
+
+test('40. Place label collision avoidance dodges aircraft icons and enforces zoom-level filtering', () => {
+  // Zoom policy: Riyadh (city1, priority 8) hidden at wide overview zoom, shown closer in
+  const riyadh = { name: '리야드', en: 'Riyadh', type: 'city1', minZoom: 2.0, priority: 8 };
+  const seoul = { name: '서울', en: 'Seoul', type: 'city1', minZoom: 1.2, priority: 10 };
+  const secondaryHub = { name: 'TestHub', en: 'TestHub', type: 'city1', minZoom: 1.2, priority: 7 };
+
+  assert.equal(getPlaceZoomPolicy(riyadh, 1.5).visible, false);
+  assert.equal(getPlaceZoomPolicy(riyadh, 2.0).visible, true);
+  assert.equal(getPlaceZoomPolicy(secondaryHub, 1.55).visible, false);
+  assert.equal(getPlaceZoomPolicy(secondaryHub, 1.95).visible, true);
+  assert.equal(getPlaceZoomPolicy(seoul, 1.55).visible, true);
+  assert.equal(getPlaceZoomPolicy(seoul, 1.55).maxAircraftHits, 0);
+  assert.equal(getPlaceZoomPolicy(seoul, 4.5).maxAircraftHits, 2);
+
+  // Aircraft sitting on Seoul's preferred right-side label position -> picks alternate clear candidate
+  const candidates = [
+    { drawX: 205.5, drawY: 200, textAlign: 'left', box: [197, 190, 240, 210], offsetPenalty: 0 },
+    { drawX: 194.5, drawY: 200, textAlign: 'right', box: [160, 190, 203, 210], offsetPenalty: 1 },
+    { drawX: 200, drawY: 188, textAlign: 'center', box: [178, 178, 222, 195], offsetPenalty: 2 }
+  ];
+  const rightBlockedGrid = buildAircraftOccupancyGrid([{ x: 222, y: 200 }], 24);
+  assert.equal(countAircraftInBox(rightBlockedGrid, 197, 190, 240, 210), 1);
+
+  const dodged = selectPlaceLabelPlacement(candidates, [], rightBlockedGrid, 0, { minX: 12, minY: 12, maxX: 800, maxY: 600 });
+  assert.ok(dodged, 'Expected alternate clear candidate to be chosen');
+  assert.equal(dodged.hits, 0);
+  assert.equal(dodged.textAlign, 'right', 'Expected left-side fallback candidate when right side has an aircraft');
+
+  // All candidates crowded at low zoom (maxAircraftHits = 0) -> returns null instead of overlapping
+  const crowdedGrid = buildAircraftOccupancyGrid([
+    { x: 222, y: 200 },
+    { x: 180, y: 200 },
+    { x: 200, y: 176 }
+  ], 24);
+  const suppressed = selectPlaceLabelPlacement(candidates, [], crowdedGrid, 0, { minX: 12, minY: 12, maxX: 800, maxY: 600 });
+  assert.equal(suppressed, null, 'Expected label to be suppressed when every candidate overlaps aircraft at low zoom');
+
+  // Higher zoom (maxAircraftHits = 1) permits placing with softened fallback
+  const allowed = selectPlaceLabelPlacement(candidates, [], crowdedGrid, 1, { minX: 12, minY: 12, maxX: 800, maxY: 600 });
+  assert.ok(allowed);
+  assert.equal(allowed.hits, 1);
+});
+
 
 
 

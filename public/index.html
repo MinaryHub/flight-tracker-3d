@@ -28,15 +28,20 @@
           <span class="utc-clock" id="utc-clock">--:--:-- UTC</span>
         </div>
         <div class="top-right-controls">
-          <button type="button" class="theme-toggle-btn" id="theme-toggle-btn" data-i18n-title="themeToggleTitle" title="Toggle Light / Dark theme (T)" aria-label="Toggle theme">☀</button>
+          <button type="button" class="theme-toggle-btn" id="theme-toggle-btn" data-i18n-title="themeToggleTitle" data-i18n-aria-label="themeToggleTitle" title="Toggle Light / Dark theme (T)" aria-label="Toggle theme">☀</button>
           <button type="button" class="lang-toggle-btn" id="lang-toggle-btn" data-i18n="langButton" data-i18n-title="langToggleTitle" title="Switch language (EN / 한국어)">한국어</button>
           <div class="mode-switch" role="group" aria-label="Live ADS-B feed selector">
             <button type="button" class="mode-btn active" id="provider-opensky" data-provider="opensky" data-i18n="modeGlobal" data-i18n-title="modeGlobalTitle" title="Global live ADS-B coverage across 103 hubs">Global</button>
             <button type="button" class="mode-btn" id="provider-adsbfi" data-provider="adsbfi" data-i18n="modeLocal" data-i18n-title="modeLocalTitle" title="Live ADS-B within 250 NM of current camera center">Nearby</button>
-            <button type="button" class="mode-btn" id="refresh-live-btn" data-i18n-title="refreshTitle" title="Refresh live ADS-B now" aria-label="Refresh">↻</button>
+            <button type="button" class="mode-btn" id="refresh-live-btn" data-i18n-title="refreshTitle" data-i18n-aria-label="refreshAriaLabel" title="Refresh live ADS-B now" aria-label="Refresh live ADS-B">
+              <svg class="refresh-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65" />
+                <polyline points="13.5 2.5 13.5 5.5 10.5 5.5" />
+              </svg>
+            </button>
           </div>
-          <button type="button" class="mobile-only-btn" id="mobile-search-btn" data-i18n="mobileSearch" aria-label="Search">Search</button>
-          <button type="button" class="mobile-only-btn" id="mobile-list-btn" data-i18n="mobileList" aria-label="Flight list">List</button>
+          <button type="button" class="mobile-only-btn" id="mobile-search-btn" data-i18n="mobileSearch" data-i18n-aria-label="mobileSearch" aria-label="Search">Search</button>
+          <button type="button" class="mobile-only-btn" id="mobile-list-btn" data-i18n="mobileList" data-i18n-aria-label="mobileList" aria-label="Flight list">List</button>
         </div>
       </div>
 
@@ -55,6 +60,7 @@
           type="search"
           id="flight-search"
           data-i18n-placeholder="searchPlaceholder"
+          data-i18n-aria-label="searchAriaLabel"
           placeholder="Search callsign, reg, ICAO24, country, type"
           autocomplete="off"
           aria-label="Search live aircraft"
@@ -69,8 +75,8 @@
     <!-- Mobile Quick Floating Controls (Zoom & Layer Toggle) -->
     <div class="mobile-fab-stack" aria-label="Quick map controls">
       <button type="button" class="fab-btn" id="mobile-layers-btn" aria-label="Layers" title="Layers">⚙</button>
-      <button type="button" class="fab-btn" id="mobile-zoom-in-btn" aria-label="Zoom in">+</button>
-      <button type="button" class="fab-btn" id="mobile-zoom-out-btn" aria-label="Zoom out">−</button>
+      <button type="button" class="fab-btn" id="mobile-zoom-in-btn" data-i18n-aria-label="zoomInAria" aria-label="Zoom in">+</button>
+      <button type="button" class="fab-btn" id="mobile-zoom-out-btn" data-i18n-aria-label="zoomOutAria" aria-label="Zoom out">−</button>
     </div>
 
     <!-- Bottom-Left Camera Presets & Layer Toggles -->
@@ -82,8 +88,8 @@
         <button type="button" class="toggle-btn active" id="toggle-places" data-i18n="togglePlaces">Places</button>
         <button type="button" class="toggle-btn active" id="toggle-airports" data-i18n="toggleAirports">Airports</button>
         <button type="button" class="toggle-btn active est-toggle" id="toggle-estimated" data-i18n="toggleEstimated" data-i18n-title="toggleEstimatedTitle" title="Project real coastal ADS-B flights across oceanic blind spots along actual routes">Oceanic Est.</button>
-        <button type="button" class="toggle-btn desktop-only-btn" id="zoom-in-btn" aria-label="Zoom in">+</button>
-        <button type="button" class="toggle-btn desktop-only-btn" id="zoom-out-btn" aria-label="Zoom out">−</button>
+        <button type="button" class="toggle-btn desktop-only-btn" id="zoom-in-btn" data-i18n-aria-label="zoomInAria" aria-label="Zoom in">+</button>
+        <button type="button" class="toggle-btn desktop-only-btn" id="zoom-out-btn" data-i18n-aria-label="zoomOutAria" aria-label="Zoom out">−</button>
       </div>
       <div class="preset-group" id="region-presets">
         <button type="button" class="chip-btn active" data-lat="36" data-lon="128" data-zoom="1.55" data-i18n="presetKorea">East Asia</button>
@@ -147,7 +153,7 @@
             <h2 class="panel-title" data-i18n="listTitle">Live Airborne Flights</h2>
             <p class="panel-subtitle" id="list-subtitle" data-i18n="listWaiting">Waiting for live telemetry...</p>
           </div>
-          <button type="button" class="icon-close-btn" id="close-list-btn" aria-label="Close">×</button>
+          <button type="button" class="icon-close-btn" id="close-list-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">×</button>
         </div>
         <div class="list-controls-bar">
           <select id="list-sort-select" class="list-select" aria-label="Sort flights">
@@ -182,7 +188,7 @@
               <p class="panel-subtitle" id="detail-airline">---</p>
             </div>
           </div>
-          <button type="button" class="icon-close-btn" id="close-detail-btn" aria-label="Close">×</button>
+          <button type="button" class="icon-close-btn" id="close-detail-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">×</button>
         </div>
 
         <!-- Real Origin -> Destination Route Card -->
@@ -303,7 +309,7 @@
             </div>
             <p class="panel-subtitle" id="airport-name">Incheon Intl · Seoul</p>
           </div>
-          <button type="button" class="icon-close-btn" id="close-airport-btn" aria-label="Close">×</button>
+          <button type="button" class="icon-close-btn" id="close-airport-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">×</button>
         </div>
 
         <div class="metar-card" id="airport-metar-card">

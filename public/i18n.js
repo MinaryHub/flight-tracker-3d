@@ -14,12 +14,17 @@ export const I18N_DICTIONARY = {
     modeLocal: 'Nearby',
     modeLocalTitle: 'Live ADS-B within 250 NM of current camera center',
     refreshTitle: 'Refresh live ADS-B now',
+    refreshAriaLabel: 'Refresh live ADS-B',
     mobileSearch: 'Search',
     mobileList: 'List',
     connectingLive: 'Connecting to live ADS-B...',
     livePrefix: 'Live',
     liveUnit: '',
     searchPlaceholder: 'Search callsign, reg, ICAO24, country, type',
+    searchAriaLabel: 'Search live aircraft',
+    closePanelAria: 'Close',
+    zoomInAria: 'Zoom in',
+    zoomOutAria: 'Zoom out',
     listToggleBtn: 'List',
     listToggleTitle: 'Open live flight list',
 
@@ -240,12 +245,17 @@ export const I18N_DICTIONARY = {
     modeLocal: '주변',
     modeLocalTitle: '현재 화면 중심 반경 250NM 실시간 ADS-B',
     refreshTitle: '실시간 ADS-B 즉시 새로고침',
+    refreshAriaLabel: '실시간 ADS-B 새로고침',
     mobileSearch: '검색',
     mobileList: '목록',
     connectingLive: '실시간 ADS-B 연결 중...',
     livePrefix: '실시간',
     liveUnit: '대',
     searchPlaceholder: '편명, 등록번호, ICAO24, 국적, 기종 검색',
+    searchAriaLabel: '실시간 항공기 검색',
+    closePanelAria: '닫기',
+    zoomInAria: '확대',
+    zoomOutAria: '축소',
     listToggleBtn: '목록',
     listToggleTitle: '실시간 항공편 목록 열기',
 
@@ -532,5 +542,9 @@ export function applyDomTranslations(lang = currentLang) {
   document.querySelectorAll('[data-i18n-title]').forEach((el) => {
     const key = el.getAttribute('data-i18n-title');
     if (key) el.setAttribute('title', t(key, null, lang));
+  });
+  document.querySelectorAll('[data-i18n-aria-label]').forEach((el) => {
+    const key = el.getAttribute('data-i18n-aria-label');
+    if (key) el.setAttribute('aria-label', t(key, null, lang));
   });
 }

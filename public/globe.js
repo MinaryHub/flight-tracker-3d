@@ -104,6 +104,120 @@ function computeSubsolarPoint(date = new Date()) {
   return { lat: decl, lon: subsolarLon };
 }
 
+export function buildAircraftOccupancyGrid(projectedFlights, cellSize = 24) {
+  const cells = new Map();
+  if (!Array.isArray(projectedFlights) || projectedFlights.length === 0) {
+    return { cellSize, cells, count: 0 };
+  }
+  for (let i = 0; i < projectedFlights.length; i++) {
+    const f = projectedFlights[i];
+    if (!Number.isFinite(f.x) || !Number.isFinite(f.y)) continue;
+    const cx = Math.floor(f.x / cellSize);
+    const cy = Math.floor(f.y / cellSize);
+    const key = (cx + 2048) * 8192 + (cy + 2048);
+    let bucket = cells.get(key);
+    if (!bucket) {
+      bucket = [];
+      cells.set(key, bucket);
+    }
+    bucket.push(f.x, f.y);
+  }
+  return { cellSize, cells, count: projectedFlights.length };
+}
+
+export function countAircraftInBox(grid, x1, y1, x2, y2, iconPad = 7) {
+  if (!grid || !grid.count) return 0;
+  const minX = x1 - iconPad;
+  const maxX = x2 + iconPad;
+  const minY = y1 - iconPad;
+  const maxY = y2 + iconPad;
+  const cs = grid.cellSize;
+  const cx1 = Math.floor(minX / cs);
+  const cx2 = Math.floor(maxX / cs);
+  const cy1 = Math.floor(minY / cs);
+  const cy2 = Math.floor(maxY / cs);
+  let hits = 0;
+  for (let cx = cx1; cx <= cx2; cx++) {
+    const rowBase = (cx + 2048) * 8192;
+    for (let cy = cy1; cy <= cy2; cy++) {
+      const bucket = grid.cells.get(rowBase + (cy + 2048));
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i += 2) {
+        const px = bucket[i];
+        const py = bucket[i + 1];
+        if (px >= minX && px <= maxX && py >= minY && py <= maxY) {
+          hits++;
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+export function getPlaceZoomPolicy(place, zoom) {
+  if (!place) return { visible: false };
+  if (zoom < (place.minZoom ?? 0.85)) return { visible: false };
+  if (place.maxZoom && zoom > place.maxZoom) return { visible: false };
+
+  // Wide-view decluttering: defer secondary cities in dense hubs until user zooms closer
+  if (place.type === 'city1' && (place.priority ?? 5) < 9) {
+    if (zoom < Math.max(place.minZoom ?? 1.2, 1.85)) {
+      return { visible: false };
+    }
+  } else if (place.type === 'city2') {
+    if (zoom < Math.max(place.minZoom ?? 2.2, 2.6)) {
+      return { visible: false };
+    }
+  }
+
+  let padScale = 1.0;
+  let maxAircraftHits = 1;
+  if (zoom < 2.2) {
+    padScale = 1.35;
+    maxAircraftHits = place.type === 'ocean' ? 1 : 0;
+  } else if (zoom < 4.0) {
+    padScale = 1.15;
+    maxAircraftHits = place.type === 'city1' ? 1 : (place.type === 'ocean' ? 2 : 0);
+  } else {
+    padScale = 1.0;
+    maxAircraftHits = place.type === 'city1' ? 2 : (place.type === 'ocean' ? 3 : 1);
+  }
+
+  return { visible: true, maxAircraftHits, padScale };
+}
+
+export function selectPlaceLabelPlacement(candidates, placedBoxes, aircraftGrid, maxAircraftHits = 0, bounds = null) {
+  let best = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const box = c.box;
+    if (bounds) {
+      if (box[0] < bounds.minX || box[2] > bounds.maxX || box[1] < bounds.minY || box[3] > bounds.maxY) {
+        continue;
+      }
+    }
+    let blocked = false;
+    for (let j = 0; j < placedBoxes.length; j++) {
+      const b = placedBoxes[j];
+      if (box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) continue;
+
+    const hits = countAircraftInBox(aircraftGrid, box[0], box[1], box[2], box[3]);
+    if (hits > maxAircraftHits) continue;
+
+    const penalty = c.offsetPenalty ?? i;
+    if (!best || hits < best.hits || (hits === best.hits && penalty < best.offsetPenalty)) {
+      best = { ...c, hits, offsetPenalty: penalty };
+      if (hits === 0 && penalty === 0) return best;
+    }
+  }
+  return best;
+}
+
 export class Globe3D {
   constructor(canvas, options = {}) {
     this.canvas = canvas;
@@ -544,12 +658,7 @@ export class Globe3D {
       this.options.dayNight ? 1 : 0,
       this.options.showGraticule ? 1 : 0,
       this.options.showBorders ? 1 : 0,
-      this.options.showPlaces ? 1 : 0,
-      this.options.showAirports ? 1 : 0,
-      this.options.lang || 'en',
-      this.selectedAirportIata || '',
-      this.landPolygons.length,
-      this.airports.length
+      this.landPolygons.length
     ].join('|');
 
     const needsBaseRedraw = !this.baseCtx ||
@@ -659,19 +768,6 @@ export class Globe3D {
       bctx.arc(cx, cy, R, 0, Math.PI * 2);
       bctx.fill();
 
-      // 7. Geographic Place Names & Airport Hubs (shared collision boxes so labels never overlap)
-      const labelBoxes = [];
-      if (this.options.showPlaces) {
-        this._drawPlaces(bctx, mat, cx, cy, R, isLight, labelBoxes);
-      }
-
-      // 8. Airport Hubs (on globe surface)
-      if (this.options.showAirports) {
-        this._drawAirports(bctx, mat, cx, cy, R, isLight, labelBoxes);
-      } else {
-        this.screenAirports = [];
-      }
-
       bctx.restore(); // End planet disc clip
 
       // Subtle crisp planet border
@@ -692,10 +788,7 @@ export class Globe3D {
         this.baseCtx.restore();
         this._baseCacheKey = baseKey;
         this._baseCacheTimeMs = now;
-        this._baseCachedAirports = this.screenAirports;
         this._baseCacheRedraws++;
-      } else {
-        this.screenAirports = this._baseCachedAirports;
       }
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.drawImage(this.baseCanvas, 0, 0);
@@ -707,7 +800,12 @@ export class Globe3D {
       drawStaticBase(ctx);
     }
 
-    // 8.5 ATC Radar Range Rings (100 NM / 250 NM) around selected airport or aircraft
+    // Project visible flights once so place/airport labels can avoid dense aircraft clusters
+    const projectedFlights = this._projectFlights(mat, cx, cy, R);
+    this.screenFlights = projectedFlights;
+    const aircraftGrid = buildAircraftOccupancyGrid(projectedFlights, 24);
+
+    // 7. Geographic Place Names, 8. Airport Hubs & 8.5 ATC Radar Range Rings (clipped to planet disc)
     const selectedAirport = this.selectedAirportIata
       ? this.airports.find((a) => a.iata === this.selectedAirportIata)
       : null;
@@ -715,14 +813,28 @@ export class Globe3D {
       ? this.flights.find((f) => f.icao24 === this.selectedIcao)
       : null;
     const selectedForRing = selectedAirport || (selectedFlight && this.zoom >= 1.4 ? selectedFlight : null);
-    if (selectedForRing && Number.isFinite(selectedForRing.lat) && Number.isFinite(selectedForRing.lon)) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, R, 0, Math.PI * 2);
-      ctx.clip();
-      this._drawRadarRangeRings(ctx, selectedForRing.lat, selectedForRing.lon, mat, cx, cy, R, isLight, Boolean(selectedAirport));
-      ctx.restore();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.clip();
+
+    const labelBoxes = [];
+    if (this.options.showPlaces) {
+      this._drawPlaces(ctx, mat, cx, cy, R, isLight, labelBoxes, aircraftGrid);
     }
+
+    if (this.options.showAirports) {
+      this._drawAirports(ctx, mat, cx, cy, R, isLight, labelBoxes, aircraftGrid);
+    } else {
+      this.screenAirports = [];
+    }
+
+    if (selectedForRing && Number.isFinite(selectedForRing.lat) && Number.isFinite(selectedForRing.lon)) {
+      this._drawRadarRangeRings(ctx, selectedForRing.lat, selectedForRing.lon, mat, cx, cy, R, isLight, Boolean(selectedAirport));
+    }
+
+    ctx.restore();
 
     // 9. Selected Flight 3D Live Track & Projected Heading Vector (or Route Arc if available)
     if (selectedFlight) {
@@ -734,7 +846,7 @@ export class Globe3D {
     }
 
     // 10. Aircraft Markers (depth-sorted, elevated in 3D space)
-    this._drawFlights(ctx, mat, cx, cy, R, isLight, now);
+    this._drawFlights(ctx, projectedFlights, isLight, now);
 
     ctx.restore();
   }
@@ -988,26 +1100,19 @@ export class Globe3D {
     ctx.stroke();
   }
 
-  _drawPlaces(ctx, mat, cx, cy, R, isLight, placedBoxes = []) {
+  _drawPlaces(ctx, mat, cx, cy, R, isLight, placedBoxes = [], aircraftGrid = null) {
     const W = this.width;
     const H = this.height;
     const zoom = this.zoom;
-
-    const overlaps = (x1, y1, x2, y2) => {
-      for (let i = 0; i < placedBoxes.length; i++) {
-        const b = placedBoxes[i];
-        if (x1 < b[2] && x2 > b[0] && y1 < b[3] && y2 > b[1]) return true;
-      }
-      return false;
-    };
+    const bounds = { minX: 12, minY: 12, maxX: W - 12, maxY: H - 12 };
 
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
 
     for (let i = 0; i < this.places.length; i++) {
       const pl = this.places[i];
-      if (zoom < (pl.minZoom ?? 0.85)) continue;
-      if (pl.maxZoom && zoom > pl.maxZoom) continue;
+      const policy = getPlaceZoomPolicy(pl, zoom);
+      if (!policy.visible) continue;
 
       const p = this._projectVec(pl.vec, mat, cx, cy, R);
       if (p.z <= 0.14) continue;
@@ -1026,77 +1131,108 @@ export class Globe3D {
       if (pl.type === 'ocean') {
         fontSize = zoom >= 2.2 ? 11.5 : 10.5;
         ctx.font = `italic 500 ${fontSize}px -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif`;
-        ctx.textAlign = 'center';
         padX = 12;
         padY = 6;
       } else if (pl.type === 'country') {
         fontSize = zoom >= 2.4 ? 12 : 10.5;
         ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif`;
-        ctx.textAlign = 'center';
         padX = 8;
         padY = 5;
       } else if (pl.type === 'city1') {
         isCity = true;
         fontSize = zoom >= 3.5 ? 12 : 10.8;
         ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif`;
-        ctx.textAlign = 'left';
         padX = 5;
         padY = 3;
       } else {
         isCity = true;
         fontSize = zoom >= 6 ? 11.2 : 10.2;
         ctx.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif`;
-        ctx.textAlign = 'left';
         padX = 4;
         padY = 2.5;
       }
 
+      padX *= policy.padScale;
+      padY *= policy.padScale;
+
       const labelText = this.options.lang === 'ko' ? pl.name : (pl.en || pl.name);
       const textW = ctx.measureText(labelText).width;
-      const drawX = isCity ? p.x + 5.5 : p.x;
-      const drawY = p.y;
-      const boxX1 = isCity ? p.x - 3 : drawX - textW * 0.5 - padX;
-      const boxX2 = isCity ? drawX + textW + padX : drawX + textW * 0.5 + padX;
-      const boxY1 = drawY - fontSize * 0.6 - padY;
-      const boxY2 = drawY + fontSize * 0.6 + padY;
+      const halfH = fontSize * 0.6;
 
-      if (overlaps(boxX1, boxY1, boxX2, boxY2)) continue;
-      placedBoxes.push([boxX1, boxY1, boxX2, boxY2]);
+      let candidates;
+      if (isCity) {
+        const dx = 5.5;
+        candidates = [
+          // Right (preferred)
+          { drawX: p.x + dx, drawY: p.y, textAlign: 'left', box: [p.x - 3, p.y - halfH - padY, p.x + dx + textW + padX, p.y + halfH + padY], offsetPenalty: 0 },
+          // Left
+          { drawX: p.x - dx, drawY: p.y, textAlign: 'right', box: [p.x - dx - textW - padX, p.y - halfH - padY, p.x + 3, p.y + halfH + padY], offsetPenalty: 1 },
+          // Above
+          { drawX: p.x, drawY: p.y - halfH - 5, textAlign: 'center', box: [p.x - textW * 0.5 - padX, p.y - fontSize - 5 - padY, p.x + textW * 0.5 + padX, p.y + 3], offsetPenalty: 2 },
+          // Below
+          { drawX: p.x, drawY: p.y + halfH + 6, textAlign: 'center', box: [p.x - textW * 0.5 - padX, p.y - 3, p.x + textW * 0.5 + padX, p.y + fontSize + 6 + padY], offsetPenalty: 3 },
+          // Upper-right
+          { drawX: p.x + dx, drawY: p.y - halfH - 3, textAlign: 'left', box: [p.x - 3, p.y - fontSize - 3 - padY, p.x + dx + textW + padX, p.y + 3], offsetPenalty: 4 },
+          // Lower-left
+          { drawX: p.x - dx, drawY: p.y + halfH + 4, textAlign: 'right', box: [p.x - dx - textW - padX, p.y - 3, p.x + 3, p.y + fontSize + 4 + padY], offsetPenalty: 5 }
+        ];
+      } else {
+        const hw = textW * 0.5;
+        candidates = [
+          // Center (preferred)
+          { drawX: p.x, drawY: p.y, textAlign: 'center', box: [p.x - hw - padX, p.y - halfH - padY, p.x + hw + padX, p.y + halfH + padY], offsetPenalty: 0 },
+          // Above
+          { drawX: p.x, drawY: p.y - 18, textAlign: 'center', box: [p.x - hw - padX, p.y - 18 - halfH - padY, p.x + hw + padX, p.y - 18 + halfH + padY], offsetPenalty: 1 },
+          // Below
+          { drawX: p.x, drawY: p.y + 18, textAlign: 'center', box: [p.x - hw - padX, p.y + 18 - halfH - padY, p.x + hw + padX, p.y + 18 + halfH + padY], offsetPenalty: 2 },
+          // Left
+          { drawX: p.x - 28, drawY: p.y, textAlign: 'center', box: [p.x - 28 - hw - padX, p.y - halfH - padY, p.x - 28 + hw + padX, p.y + halfH + padY], offsetPenalty: 3 },
+          // Right
+          { drawX: p.x + 28, drawY: p.y, textAlign: 'center', box: [p.x + 28 - hw - padX, p.y - halfH - padY, p.x + 28 + hw + padX, p.y + halfH + padY], offsetPenalty: 4 }
+        ];
+      }
+
+      const chosen = selectPlaceLabelPlacement(candidates, placedBoxes, aircraftGrid, policy.maxAircraftHits, bounds);
+      if (!chosen) continue;
+      placedBoxes.push(chosen.box);
+
+      const effectiveAlpha = chosen.hits > 0 ? alpha * 0.78 : alpha;
 
       if (isCity) {
         const dotR = pl.type === 'city1' ? (zoom >= 3 ? 2.1 : 1.7) : 1.35;
         ctx.fillStyle = isLight
-          ? `rgba(15, 23, 42, ${0.75 * alpha})`
-          : `rgba(226, 240, 255, ${0.82 * alpha})`;
+          ? `rgba(15, 23, 42, ${0.75 * effectiveAlpha})`
+          : `rgba(226, 240, 255, ${0.82 * effectiveAlpha})`;
         ctx.beginPath();
         ctx.arc(p.x, p.y, dotR, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      ctx.lineWidth = pl.type === 'ocean' ? 2.2 : 2.8;
+      ctx.textAlign = chosen.textAlign;
+      ctx.lineWidth = pl.type === 'ocean' ? 2.4 : 3.2;
       ctx.strokeStyle = isLight
-        ? `rgba(240, 246, 252, ${0.85 * alpha})`
-        : `rgba(4, 12, 24, ${0.86 * alpha})`;
-      ctx.strokeText(labelText, drawX, drawY);
+        ? `rgba(240, 246, 252, ${0.9 * effectiveAlpha})`
+        : `rgba(4, 12, 24, ${0.9 * effectiveAlpha})`;
+      ctx.strokeText(labelText, chosen.drawX, chosen.drawY);
 
       if (pl.type === 'ocean') {
         ctx.fillStyle = isLight
-          ? `rgba(30, 88, 145, ${0.52 * alpha})`
-          : `rgba(125, 194, 244, ${0.46 * alpha})`;
+          ? `rgba(30, 88, 145, ${0.52 * effectiveAlpha})`
+          : `rgba(125, 194, 244, ${0.46 * effectiveAlpha})`;
       } else if (pl.type === 'country') {
         ctx.fillStyle = isLight
-          ? `rgba(51, 65, 85, ${0.72 * alpha})`
-          : `rgba(186, 214, 242, ${0.68 * alpha})`;
+          ? `rgba(51, 65, 85, ${0.74 * effectiveAlpha})`
+          : `rgba(186, 214, 242, ${0.7 * effectiveAlpha})`;
       } else if (pl.type === 'city1') {
         ctx.fillStyle = isLight
-          ? `rgba(15, 23, 42, ${0.9 * alpha})`
-          : `rgba(232, 243, 255, ${0.9 * alpha})`;
+          ? `rgba(15, 23, 42, ${0.9 * effectiveAlpha})`
+          : `rgba(232, 243, 255, ${0.9 * effectiveAlpha})`;
       } else {
         ctx.fillStyle = isLight
-          ? `rgba(30, 41, 59, ${0.82 * alpha})`
-          : `rgba(196, 218, 242, ${0.82 * alpha})`;
+          ? `rgba(30, 41, 59, ${0.82 * effectiveAlpha})`
+          : `rgba(196, 218, 242, ${0.82 * effectiveAlpha})`;
       }
-      ctx.fillText(labelText, drawX, drawY);
+      ctx.fillText(labelText, chosen.drawX, chosen.drawY);
     }
     ctx.textAlign = 'left';
   }
@@ -1154,23 +1290,15 @@ export class Globe3D {
     return best;
   }
 
-  _drawAirports(ctx, mat, cx, cy, R, isLight, placedBoxes = []) {
+  _drawAirports(ctx, mat, cx, cy, R, isLight, placedBoxes = [], aircraftGrid = null) {
     const showLabels = this.zoom >= (this.options.showPlaces ? 2.1 : 1.55);
     const W = this.width;
     const H = this.height;
+    const bounds = { minX: 6, minY: 6, maxX: W - 6, maxY: H - 6 };
     this.screenAirports = [];
     ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
     ctx.lineJoin = 'round';
-
-    const overlaps = (x1, y1, x2, y2) => {
-      for (let i = 0; i < placedBoxes.length; i++) {
-        const b = placedBoxes[i];
-        if (x1 < b[2] && x2 > b[0] && y1 < b[3] && y2 > b[1]) return true;
-      }
-      return false;
-    };
 
     for (const a of this.airports) {
       const p = this._projectVec(a.vec, mat, cx, cy, R);
@@ -1202,30 +1330,40 @@ export class Globe3D {
       if ((showLabels || isSelectedApt) && p.z > 0.25) {
         const w = ctx.measureText(a.iata).width;
         const candidates = [
-          [p.x + 5, p.y],
-          [p.x + 5, p.y + 10],
-          [p.x - w - 5, p.y]
+          // Right
+          { drawX: p.x + 5, drawY: p.y, textAlign: 'left', box: [p.x + 3, p.y - 6, p.x + 8 + w, p.y + 6], offsetPenalty: 0 },
+          // Lower-right
+          { drawX: p.x + 5, drawY: p.y + 10, textAlign: 'left', box: [p.x + 3, p.y + 4, p.x + 8 + w, p.y + 16], offsetPenalty: 1 },
+          // Left
+          { drawX: p.x - 5, drawY: p.y, textAlign: 'right', box: [p.x - 8 - w, p.y - 6, p.x - 3, p.y + 6], offsetPenalty: 2 },
+          // Above
+          { drawX: p.x, drawY: p.y - 10, textAlign: 'center', box: [p.x - w * 0.5 - 3, p.y - 16, p.x + w * 0.5 + 3, p.y - 4], offsetPenalty: 3 },
+          // Below
+          { drawX: p.x, drawY: p.y + 11, textAlign: 'center', box: [p.x - w * 0.5 - 3, p.y + 5, p.x + w * 0.5 + 3, p.y + 17], offsetPenalty: 4 }
         ];
-        for (const [lx, ly] of candidates) {
-          const box = [lx - 2, ly - 6, lx + w + 3, ly + 6];
-          if (isSelectedApt || !overlaps(box[0], box[1], box[2], box[3])) {
-            placedBoxes.push(box);
-            ctx.lineWidth = 2.4;
-            ctx.strokeStyle = isLight
-              ? `rgba(240, 246, 252, ${0.82 * alpha})`
-              : `rgba(4, 12, 24, ${0.86 * alpha})`;
-            ctx.strokeText(a.iata, lx, ly);
-            ctx.fillStyle = isSelectedApt
-              ? '#7dd3fc'
-              : (isLight
-                ? `rgba(14, 116, 144, ${0.88 * alpha})`
-                : `rgba(125, 211, 252, ${0.86 * alpha})`);
-            ctx.fillText(a.iata, lx, ly);
-            break;
-          }
+        const maxHits = isSelectedApt ? Infinity : (this.zoom >= 3.0 ? 1 : 0);
+        const chosen = isSelectedApt
+          ? (selectPlaceLabelPlacement(candidates, [], aircraftGrid, Infinity, null) || candidates[0])
+          : selectPlaceLabelPlacement(candidates, placedBoxes, aircraftGrid, maxHits, bounds);
+
+        if (chosen) {
+          placedBoxes.push(chosen.box);
+          ctx.textAlign = chosen.textAlign;
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = isLight
+            ? `rgba(240, 246, 252, ${0.86 * alpha})`
+            : `rgba(4, 12, 24, ${0.9 * alpha})`;
+          ctx.strokeText(a.iata, chosen.drawX, chosen.drawY);
+          ctx.fillStyle = isSelectedApt
+            ? '#7dd3fc'
+            : (isLight
+              ? `rgba(14, 116, 144, ${0.88 * alpha})`
+              : `rgba(125, 211, 252, ${0.86 * alpha})`);
+          ctx.fillText(a.iata, chosen.drawX, chosen.drawY);
         }
       }
     }
+    ctx.textAlign = 'left';
   }
 
   _drawRadarRangeRings(ctx, centerLat, centerLon, mat, cx, cy, R, isLight, isAirport = false) {
@@ -1456,7 +1594,7 @@ export class Globe3D {
     ctx.restore();
   }
 
-  _drawFlights(ctx, mat, cx, cy, R, isLight, now) {
+  _projectFlights(mat, cx, cy, R) {
     const projected = [];
     const showTrails = this.options.showTrails;
     const altExag = 1 / (1 + Math.max(0, this.zoom - 2) * 0.32);
@@ -1514,8 +1652,10 @@ export class Globe3D {
 
     // Painter's depth sort (far -> near)
     projected.sort((a, b) => a.z - b.z);
-    this.screenFlights = projected;
+    return projected;
+  }
 
+  _drawFlights(ctx, projected, isLight, now) {
     const dense = projected.length > 700;
     const densityScale = projected.length > 1800 ? 0.72 : (projected.length > 900 ? 0.85 : 1);
     const baseSize = Math.min(16.0, (4.4 + Math.log2(Math.max(1, this.zoom)) * 2.15) * densityScale);
