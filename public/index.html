@@ -12,6 +12,26 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="modulepreload" href="./app.js" />
+  <link rel="modulepreload" href="./globe.js" />
+  <link rel="modulepreload" href="./aviation-meta.js" />
+  <link rel="modulepreload" href="./flight-engine.js" />
+  <link rel="modulepreload" href="./i18n.js" />
+  <link rel="modulepreload" href="./world-data.js" />
+  <link rel="modulepreload" href="./places-data.js" />
+  <script>
+    (function () {
+      try {
+        var sp = new URLSearchParams(window.location.search);
+        var api = (sp.get('api') || '').trim();
+        if (api === 'none' || api === 'off' || api === 'false') return;
+        var base = api
+          ? api.replace(/\/$/, '')
+          : (window.location.hostname.endsWith('github.io') ? 'https://flight-tracker-3d-psi.vercel.app' : '');
+        window.__aeroglobeBootPromise = fetch(base + '/api/flights?provider=opensky&estimated=1&format=compact');
+      } catch (_) {}
+    })();
+  </script>
 </head>
 <body>
   <main class="app-shell" id="app-shell">

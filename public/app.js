@@ -1611,10 +1611,15 @@ function restoreClientSnapshot() {
       return false;
     }
     const ageSec = (Date.now() - parsed.savedAt) / 1000;
-    if (ageSec < 0 || ageSec >= 300) return false;
+    if (ageSec < 0 || ageSec >= 1200) return false;
 
-    const dtClamp = Math.min(45, ageSec);
-    const moved = parsed.flights.map((f) => extrapolateLiveFlight(hydrateFlight(f), dtClamp));
+    const sourceList = ageSec < 300
+      ? parsed.flights
+      : parsed.flights.filter((f) => f && (f.altitudeFt || 0) >= 20000 && (f.speedKts || 0) >= 260);
+    if (sourceList.length === 0) return false;
+
+    const dtClamp = Math.min(ageSec < 300 ? 60 : 180, ageSec);
+    const moved = sourceList.map((f) => extrapolateLiveFlight(hydrateFlight(f), dtClamp));
     state.activeSource = parsed.activeSource || 'adsb-global';
     state.rawFlights = moved;
     state.lastSyncMs = performance.now();
@@ -1786,10 +1791,17 @@ async function fetchBackendOnce({ focus = false, isBootstrap = false } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), isBootstrap ? 8000 : 15000);
   try {
-    const fetchOpts = focus
-      ? { cache: 'no-store', signal: controller.signal }
-      : { signal: controller.signal };
-    const res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), fetchOpts);
+    let res;
+    if (isBootstrap && !focus && state.provider === 'opensky' && state.showEstimated && window.__aeroglobeBootPromise) {
+      const preflight = window.__aeroglobeBootPromise;
+      delete window.__aeroglobeBootPromise;
+      res = await preflight;
+    } else {
+      const fetchOpts = focus
+        ? { cache: 'no-store', signal: controller.signal }
+        : { signal: controller.signal };
+      res = await fetch(apiUrl(`/api/flights?${qs.toString()}`), fetchOpts);
+    }
     if (!res.ok) {
       if (isBootstrap) return { ok: false, status: res.status };
       if (reqSeq < flightsRequestSeq) return { ok: false, stale: true };
@@ -1854,9 +1866,10 @@ function getAdaptivePollIntervalMs() {
   }
   if (document.hidden) return 60_000;
   const sp = state.lastScanProgress;
-  const base = (state.activeSource === 'adsb-global' && sp && sp.completed < sp.total)
-    ? 4_000
-    : 6_000;
+  let base = 6_000;
+  if (state.activeSource === 'adsb-global' && sp && sp.completed < sp.total) {
+    base = sp.completed < 35 ? 2_500 : 3_500;
+  }
   return Math.round(base * (0.9 + Math.random() * 0.2));
 }
 
@@ -2542,32 +2555,58 @@ async function init() {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  // Load 50m high-detail coastlines, country borders & lakes in parallel with live flights
-  loadDetailedGeo();
+  let geoStarted = false;
+  const ensureDetailedGeo = () => {
+    if (geoStarted) return;
+    geoStarted = true;
+    loadDetailedGeo();
+  };
+  const geoFallbackTimer = setTimeout(ensureDetailedGeo, 900);
 
   const apiOverride = (urlParams.get('api') || '').trim();
   const disabledRemote = apiOverride === 'none' || apiOverride === 'off' || apiOverride === 'false';
   if (disabledRemote) {
+    clearTimeout(geoFallbackTimer);
+    ensureDetailedGeo();
     state.backendAvailable = await detectBackend();
     await loadAirports();
     connectLiveFeed(!state.backendWaking);
     return;
   }
 
-  // Optimistic zero-waterfall boot: fire /api/flights at t=0ms instead of blocking on /api/health -> /api/airports
+  // Optimistic zero-waterfall Edge-cached boot: consume <head> t=0ms /api/flights compact snapshot
   state.apiBase = apiOverride
     ? apiOverride.replace(/\/$/, '')
     : (window.location.hostname.endsWith('github.io') ? DEFAULT_REMOTE_API_BASE.replace(/\/$/, '') : '');
   statusDotEl.className = 'status-dot warn';
   sourceLabelEl.textContent = t('srcLoading');
 
-  const boot = await fetchBackendOnce({ focus: true, isBootstrap: true });
+  const boot = await fetchBackendOnce({ focus: false, isBootstrap: true });
+  clearTimeout(geoFallbackTimer);
+  ensureDetailedGeo();
   if (boot.ok) {
     state.backendAvailable = true;
     state.backendWaking = false;
     state.backendWakeAttempts = 0;
     loadAirports(); // Non-blocking enrichment of 66 hub coordinates
     startBackendPolling(false);
+
+    // Non-blocking post-paint camera boost only if initial viewport happens to be sparse
+    const camLat = globe.targetLat;
+    const camLon = ((((globe.targetLon + 180) % 360) + 360) % 360) - 180;
+    let nearbyCount = 0;
+    for (let i = 0; i < state.rawFlights.length && nearbyCount < 3; i++) {
+      const f = state.rawFlights[i];
+      if (!f || Math.abs(f.lat - camLat) > 4.5) continue;
+      if (haversineKm(camLat, camLon, f.lat, f.lon) <= 450) nearbyCount++;
+    }
+    if (nearbyCount < 3) {
+      setTimeout(() => {
+        if (state.backendAvailable && !document.hidden) {
+          fetchBackendOnce({ focus: true }).catch(() => {});
+        }
+      }, 450);
+    }
     return;
   }
 

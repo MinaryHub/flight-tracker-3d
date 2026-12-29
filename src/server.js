@@ -158,7 +158,7 @@ function sendPreEncoded(req, res, status, entry, { compact = false } = {}) {
   const useGzip = gzipTarget && clientAcceptsGzip(req);
   const body = useGzip ? gzipTarget : jsonTarget;
   const cacheControl = entry.payload?.ok
-    ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10'
+    ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=60'
     : 'no-store';
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
@@ -596,11 +596,12 @@ export function createRequestHandler(options = {}) {
         !adsbClient.inFlightServerlessBatch &&
         Date.now() - (adsbClient.lastServerlessHarvestMs || 0) >= 8_000
       ) {
-        const latVal = Number.isFinite(parsedLat) ? parsedLat : 37.46;
-        const lonVal = Number.isFinite(parsedLon) ? parsedLon : 126.44;
+        const latVal = params.focus && Number.isFinite(parsedLat) ? parsedLat : null;
+        const lonVal = params.focus && Number.isFinite(parsedLon) ? parsedLon : null;
+        const sweepPairs = adsbClient.scannedCells && adsbClient.scannedCells.size < 103 ? 8 : 5;
         scheduleBackground(async () => {
           const wantSpecial = Date.now() - (adsbClient.lastSpecialFeedMs || 0) >= 60_000;
-          const hRes = await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: 3, includeSpecial: wantSpecial });
+          const hRes = await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: sweepPairs, includeSpecial: wantSpecial });
           if (!hRes?.leasedByOther) {
             if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
               Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
@@ -763,29 +764,39 @@ export function createRequestHandler(options = {}) {
         lastCronHarvestMs = nowCron;
 
         await ensureHydrated();
-        const pairs = Math.max(1, Math.min(10, Number(reqUrl.searchParams.get('pairs') || 6)));
+        const pairs = Math.max(1, Math.min(22, Number(reqUrl.searchParams.get('pairs') || 14)));
         let openSkyRefreshed = false;
-        let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0 };
+        let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0, leasedByOther: false };
 
         const hasOpenSkyAuth = Boolean((adsbClient.clientId && adsbClient.clientSecret) || (adsbClient.username && adsbClient.password));
-        if (hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function') {
-          const osRes = await adsbClient.fetchOpenSky();
-          if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
-            openSkyRefreshed = true;
-            oceanicEstimator.observeLiveFlights(osRes.flights);
+        const openSkyTask = (hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function')
+          ? adsbClient.fetchOpenSky().catch(() => null)
+          : Promise.resolve(null);
+        const hubBatchTask = typeof adsbClient.harvestServerlessBatch === 'function'
+          ? adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, bypassLease: false })
+          : Promise.resolve(harvestResult);
+
+        const [osRes, batchRes] = await Promise.all([openSkyTask, hubBatchTask]);
+        if (batchRes) {
+          harvestResult = batchRes;
+        }
+        if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
+          openSkyRefreshed = true;
+          oceanicEstimator.observeLiveFlights(osRes.flights);
+          if (!harvestResult.totalHarvested) {
             harvestResult.totalHarvested = osRes.flights.length;
             harvestResult.hubCount = osRes.flights.length;
           }
         }
 
-        if (!openSkyRefreshed && typeof adsbClient.harvestServerlessBatch === 'function') {
-          harvestResult = await adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, bypassLease: true });
-        }
         let routesResolved = 0;
-        if (typeof oceanicEstimator.flushLookupsBatch === 'function') {
+        if (!harvestResult?.leasedByOther && typeof oceanicEstimator.flushLookupsBatch === 'function') {
           routesResolved = await oceanicEstimator.flushLookupsBatch(8);
         }
-        const persisted = await persistServerlessState(true);
+        const persisted = !harvestResult?.leasedByOther
+          ? await persistServerlessState(true)
+          : false;
+        snapshotCache.clear();
         return sendJson(req, res, 200, {
           ok: true,
           runtime: serverless ? 'vercel-serverless' : 'node-server',
@@ -868,7 +879,7 @@ export function createRequestHandler(options = {}) {
             totalCount: sourcePayload.flights.length,
             rows
           }, {
-            'Cache-Control': sourcePayload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10' : 'no-store'
+            'Cache-Control': sourcePayload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=60' : 'no-store'
           });
         }
 
@@ -879,7 +890,7 @@ export function createRequestHandler(options = {}) {
           totalCount: sourcePayload.flights.length,
           flights: filtered
         }, {
-          'Cache-Control': sourcePayload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10' : 'no-store'
+          'Cache-Control': sourcePayload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=60' : 'no-store'
         });
       }
 

@@ -491,11 +491,11 @@ export class LiveAdsbClient {
     this.specialFeedCycle = 0;
     this.specialFeeds = { milCount: 0, emergencyCount: 0, lastAt: null };
 
-    // Cold-boot warm-start persistence (Upstash Redis + optional local file) + 25m satellite/oceanic retention
-    this.hubRetentionMs = Number(options.hubRetentionMs || (this.serverless ? 480_000 : 320_000));
-    this.oceanicRetentionMs = Number(options.oceanicRetentionMs || 25 * 60_000);
-    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 1_200_000 : 300_000));
-    this.warmStartRedisTtlSec = Number(options.warmStartRedisTtlSec || (this.serverless ? 1800 : 300));
+    // Cold-boot warm-start persistence (Upstash Redis + optional local file) + 30m rolling planetary/oceanic retention
+    this.hubRetentionMs = Number(options.hubRetentionMs || (this.serverless ? 1_800_000 : 320_000));
+    this.oceanicRetentionMs = Number(options.oceanicRetentionMs || 30 * 60_000);
+    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 1_800_000 : 300_000));
+    this.warmStartRedisTtlSec = Number(options.warmStartRedisTtlSec || (this.serverless ? 14_400 : 300));
     this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
     this.warmStartFile = this.serverless
@@ -503,12 +503,13 @@ export class LiveAdsbClient {
       : (options.warmStartFile ?? process.env.LIVE_WARMSTART_FILE ?? null);
     this.warmPersistTimer = null;
     this.warmRestoredCount = 0;
+    this.needsImmediateRefresh = false;
     this.lastWarmPersistAt = null;
     this.lastServerlessHarvestMs = 0;
     this.inFlightServerlessBatch = null;
     this.lastSpecialFeedMs = 0;
     this.instanceId = Math.random().toString(36).slice(2, 10);
-    this.harvestLeaseTtlSec = Number(options.harvestLeaseTtlSec || 14);
+    this.harvestLeaseTtlSec = Number(options.harvestLeaseTtlSec || 20);
     this.lastFollowerRedisSyncMs = 0;
     this.distributedLeaseStats = { acquired: 0, skipped: 0, followerSyncs: 0 };
 
@@ -858,7 +859,7 @@ export class LiveAdsbClient {
 
       const res = await fetch(OPENSKY_STATES_URL, {
         headers,
-        signal: AbortSignal.timeout(8500)
+        signal: AbortSignal.timeout(this.serverless ? 4500 : 8500)
       });
 
       if (!res.ok) {
@@ -916,7 +917,9 @@ export class LiveAdsbClient {
         : (err?.message || 'OpenSky Network에 연결할 수 없습니다');
       this.lastOpenSkyError = msg;
       this.openSkyTimeoutCount += 1;
-      const backoffMs = this.openSkyTimeoutCount >= 2 ? 900_000 : 300_000;
+      const backoffMs = this.openSkyTimeoutCount >= 3
+        ? 1_800_000
+        : (this.openSkyTimeoutCount >= 2 ? 900_000 : 300_000);
       this.openSkyBackoffUntilMs = Date.now() + backoffMs;
       this.diagnostics.opensky = { status: 'ERROR', count: 0, error: msg, at: new Date().toISOString() };
       return { ok: false, source: 'opensky', error: msg, flights: [] };
@@ -975,6 +978,10 @@ export class LiveAdsbClient {
       const msg = err?.message || 'adsb.fi 연결 실패';
       this.diagnostics.adsbfi = { status: 'ERROR', count: 0, error: msg, at: new Date().toISOString() };
       return { ok: false, source: 'adsbfi', error: msg, flights: [] };
+    } finally {
+      if (this.minProviderIntervalMs >= 100) {
+        this.lastAdsbFiCallMs = Date.now();
+      }
     }
   }
 
@@ -1021,6 +1028,10 @@ export class LiveAdsbClient {
       const msg = err?.message || 'adsb.lol 연결 실패';
       this.diagnostics.adsblol = { status: 'ERROR', count: 0, error: msg, at: new Date().toISOString() };
       return { ok: false, source: 'adsblol', error: msg, flights: [] };
+    } finally {
+      if (this.minProviderIntervalMs >= 100) {
+        this.lastAdsbLolCallMs = Date.now();
+      }
     }
   }
 
@@ -1059,10 +1070,12 @@ export class LiveAdsbClient {
       if (f?.oceanicContact) {
         if (ageSec <= maxOceanicSec) {
           const seenOffsetSec = typeof f.seenPosSec === 'number' ? Math.min(1200, Math.max(0, f.seenPosSec)) : 0;
-          list.push(deadReckonFlight(f, Math.min(ageSec + seenOffsetSec, 1500), 1500));
+          list.push(deadReckonFlight(f, Math.min(ageSec + seenOffsetSec, 1800), 1800));
         }
       } else if (ageSec <= maxTerrestrialSec) {
-        list.push(deadReckonFlight(f, Math.min(ageSec, 150)));
+        const isSteadyCruise = (f?.altitudeFt || 0) >= 22000 && (f?.speedKts || 0) >= 280 && Math.abs(f?.verticalRateFpm || 0) < 600;
+        const maxDriftSec = isSteadyCruise ? 480 : 150;
+        list.push(deadReckonFlight(f, Math.min(ageSec, maxDriftSec), maxDriftSec));
       }
     }
     return this.sampleEvenly(list, this.maxFlights);
@@ -1264,7 +1277,46 @@ export class LiveAdsbClient {
     return cell;
   }
 
+  _resolveColdBootFocusCell(lat, lon) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    const deg2rad = Math.PI / 180;
+    const latRad = lat * deg2rad;
+    let nearest = null;
+    let minKm = Infinity;
+    for (let i = 0; i < GLOBAL_LIVE_HUBS.length; i++) {
+      const h = GLOBAL_LIVE_HUBS[i];
+      if (h.gateway) continue;
+      const dLat = (h.lat - lat) * deg2rad;
+      const dLon = (h.lon - lon) * deg2rad;
+      const a = Math.sin(dLat / 2) ** 2 +
+        Math.cos(latRad) * Math.cos(h.lat * deg2rad) * Math.sin(dLon / 2) ** 2;
+      const km = 2 * 6371.0088 * Math.asin(Math.min(1, Math.sqrt(a)));
+      if (km < minKm) {
+        minKm = km;
+        nearest = h;
+      }
+    }
+    if (nearest && minKm <= 780) {
+      return { ...nearest, _priority: true };
+    }
+    return { lat, lon, _priority: true };
+  }
+
   async _harvestOnePair(focusCell = null) {
+    if (this.minProviderIntervalMs >= 100) {
+      const tCheck = Date.now();
+      const waitFi = tCheck >= (this.adsbFiBackoffUntilMs || 0)
+        ? Math.max(0, this.minProviderIntervalMs + 35 - (tCheck - this.lastAdsbFiCallMs))
+        : 0;
+      const waitLol = tCheck >= (this.adsbLolBackoffUntilMs || 0)
+        ? Math.max(0, this.minProviderIntervalMs + 35 - (tCheck - this.lastAdsbLolCallMs))
+        : 0;
+      const waitMax = Math.max(waitFi, waitLol);
+      if (waitMax > 0 && waitMax <= 1650) {
+        await new Promise((r) => setTimeout(r, waitMax));
+      }
+    }
+
     const nowStart = Date.now();
     const fiReady = nowStart >= (this.adsbFiBackoffUntilMs || 0);
     const lolReady = nowStart >= (this.adsbLolBackoffUntilMs || 0);
@@ -1286,6 +1338,9 @@ export class LiveAdsbClient {
         : (this.priorityQueue.length > 0
           ? this.priorityQueue.shift()
           : this._nextScheduledHarvestCell());
+      if (focusCell && cellA?.id && cellB?.id && cellA.id === cellB.id) {
+        cellB = this._nextScheduledHarvestCell();
+      }
     }
 
     const [resFi, resLol] = await Promise.all([
@@ -1328,7 +1383,7 @@ export class LiveAdsbClient {
   async tryAcquireHarvestLease(ttlSec = this.harvestLeaseTtlSec) {
     if (!this.serverless || !this.upstashUrl || !this.upstashToken) return true;
     try {
-      const ttl = Math.max(5, Math.round(Number(ttlSec) || 14));
+      const ttl = Math.max(5, Math.round(Number(ttlSec) || 20));
       const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
         method: 'POST',
         headers: {
@@ -1354,19 +1409,40 @@ export class LiveAdsbClient {
     }
   }
 
+  async renewHarvestLease(ttlSec = this.harvestLeaseTtlSec) {
+    if (!this.serverless || !this.upstashUrl || !this.upstashToken) return true;
+    try {
+      const ttl = Math.max(8, Math.round(Number(ttlSec) || 22));
+      const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.upstashToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(['SET', UPSTASH_HARVEST_LOCK_KEY, this.instanceId, 'XX', 'EX', ttl]),
+        signal: AbortSignal.timeout(2500)
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Bounded request-driven global ADS-B harvest for serverless runtimes (Vercel Fluid Compute).
-   * Coalesces concurrent requests so visitor traffic never multiplies upstream API calls.
+   * Coalesces concurrent requests so visitor traffic never multiplies upstream API calls,
+   * and checkpoints incremental snapshots to Redis every 4 pairs during multi-continent sweeps.
    */
-  async harvestServerlessBatch({ lat = 37.46, lon = 126.44, pairs = 2, includeSpecial = false, bypassLease = false } = {}) {
+  async harvestServerlessBatch({ lat = null, lon = null, pairs = 2, includeSpecial = false, bypassLease = false } = {}) {
     if (this.inFlightServerlessBatch) return this.inFlightServerlessBatch;
-    const count = Math.max(1, Math.min(10, Number(pairs) || 1));
+    const count = Math.max(1, Math.min(24, Number(pairs) || 1));
 
     this.inFlightServerlessBatch = (async () => {
+      const leaseTtl = count >= 6 ? Math.max(this.harvestLeaseTtlSec, 24) : this.harvestLeaseTtlSec;
       if (!bypassLease && this.serverless && this.upstashUrl && this.upstashToken) {
-        const gotLease = await this.tryAcquireHarvestLease(this.harvestLeaseTtlSec);
+        const gotLease = await this.tryAcquireHarvestLease(leaseTtl);
         if (!gotLease) {
-          await this.syncFromWarmStartIfStale(20_000);
+          await this.syncFromWarmStartIfStale(10_000);
           this.lastServerlessHarvestMs = Date.now();
           return {
             pairsCompleted: 0,
@@ -1379,21 +1455,37 @@ export class LiveAdsbClient {
 
       let totalHarvested = 0;
       let pairsCompleted = 0;
-      const includeFocus = Number.isFinite(Number(lat)) && Number.isFinite(Number(lon)) &&
+      const hasValidCoords = lat !== null && lon !== null && Number.isFinite(Number(lat)) && Number.isFinite(Number(lon));
+      const includeFocus = hasValidCoords &&
         (Date.now() - this.lastFocusQuery.at >= 12_000 ||
           this.lastFocusQuery.lat === null ||
-          Math.abs(lat - this.lastFocusQuery.lat) > 2.5 ||
-          Math.abs(lon - this.lastFocusQuery.lon) > 2.5);
+          Math.abs(Number(lat) - this.lastFocusQuery.lat) > 2.5 ||
+          Math.abs(Number(lon) - this.lastFocusQuery.lon) > 2.5);
       if (includeFocus) {
         this.lastFocusQuery = { lat: Number(lat), lon: Number(lon), at: Date.now() };
       }
+
+      const interPairDelayMs = this.minProviderIntervalMs >= 100
+        ? Math.min(1300, this.minProviderIntervalMs + 35)
+        : Math.max(0, this.minProviderIntervalMs);
 
       for (let i = 0; i < count; i++) {
         const focusCell = i === 0 && includeFocus ? { lat: Number(lat), lon: Number(lon), _priority: true } : null;
         totalHarvested += await this._harvestOnePair(focusCell);
         pairsCompleted++;
+
         if (i < count - 1) {
-          await new Promise((r) => setTimeout(r, Math.max(250, Math.min(1250, this.minProviderIntervalMs))));
+          const checkpointStart = Date.now();
+          if (this.serverless && this.upstashUrl && this.upstashToken && count >= 6 && pairsCompleted % 4 === 0) {
+            await Promise.allSettled([
+              !bypassLease ? this.renewHarvestLease(24) : null,
+              this.saveWarmStartState()
+            ]);
+          }
+          const remainingDelay = interPairDelayMs - (Date.now() - checkpointStart);
+          if (remainingDelay > 0) {
+            await new Promise((r) => setTimeout(r, remainingDelay));
+          }
         }
       }
 
@@ -1401,6 +1493,7 @@ export class LiveAdsbClient {
         await this.fetchGlobalSpecialFeeds().catch(() => {});
       }
 
+      this.needsImmediateRefresh = false;
       this.lastServerlessHarvestMs = Date.now();
       return { pairsCompleted, totalHarvested, hubCount: this.hubFlights.size, leasedByOther: false };
     })().finally(() => {
@@ -1428,8 +1521,9 @@ export class LiveAdsbClient {
   async _runSharedColdBoot(lat, lon) {
     if (this.inFlightBoot) return this.inFlightBoot;
     this.inFlightBoot = (async () => {
+      const seed = this._resolveColdBootFocusCell(lat, lon) || { lat, lon };
       const [rFocus, rExtra] = await Promise.all([
-        this.fetchAdsbFi(lat, lon, 250),
+        this.fetchAdsbFi(seed.lat, seed.lon, 250),
         this.fetchAdsbLol(50.5, 6.0, 250)
       ]);
       if (rFocus.ok) this._mergeIntoHubCache(rFocus.flights);
@@ -1480,13 +1574,13 @@ export class LiveAdsbClient {
     }
 
     // Global mode priority 2: OpenSky Network single-request global
-    // Authenticated serverless cold starts (cachedOpenSky empty) check Redis snapshot first and probe OpenSky
-    // in the background so cloud IP timeouts never stall /api/flights requests.
+    // When hubFlights is already warm, check OpenSky Redis & probe strictly in background (0ms response wait).
     const hasOpenSkyAuth = Boolean((this.clientId && this.clientSecret) || (this.username && this.password));
     let globalRes = { ok: false, error: null, flights: [] };
     if (hasOpenSkyAuth && this.serverless && this.cachedOpenSky.length === 0) {
       const openSkyRedisIntervalMs = Date.now() < this.openSkyBackoffUntilMs ? 60_000 : 15_000;
-      if (this.upstashUrl && this.upstashToken && Date.now() - this.lastOpenSkyRedisLoadMs >= openSkyRedisIntervalMs) {
+      const canCheckRedis = Boolean(this.upstashUrl && this.upstashToken && Date.now() - this.lastOpenSkyRedisLoadMs >= openSkyRedisIntervalMs);
+      if (canCheckRedis && this.hubFlights.size === 0) {
         const redisHit = await this.loadOpenSkyFromRedis();
         if (redisHit && Array.isArray(redisHit.flights) && redisHit.flights.length > 0 &&
           Date.now() - redisHit.updatedAt < this.pollIntervalMs) {
@@ -1500,12 +1594,19 @@ export class LiveAdsbClient {
           };
         }
       }
-      if (Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky) {
-        const runBg = () => this.fetchOpenSky({ scheduleBackground }).catch(() => {});
+      if ((canCheckRedis && this.hubFlights.size > 0) || (Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky)) {
+        const runBg = async () => {
+          if (canCheckRedis && this.cachedOpenSky.length === 0) {
+            await this.loadOpenSkyFromRedis().catch(() => {});
+          }
+          if (Date.now() >= this.openSkyBackoffUntilMs && !this.inFlightOpenSky && this.cachedOpenSky.length === 0) {
+            await this.fetchOpenSky({ scheduleBackground }).catch(() => {});
+          }
+        };
         if (typeof scheduleBackground === 'function') {
           scheduleBackground(runBg);
         } else {
-          runBg();
+          runBg().catch(() => {});
         }
       }
     } else if (hasOpenSkyAuth || (this.cachedOpenSky.length > 0 && Date.now() - this.lastOpenSkySuccessMs < 90_000)) {
@@ -1520,10 +1621,15 @@ export class LiveAdsbClient {
     // Global mode priority 3: 103-cell shared planetary cache (ZERO per-visitor upstream spikes!)
     let backgroundScheduled = false;
     if (this.serverless) {
-      const runBgBatch = (pairs) => {
+      const runBgBatch = (pairs, includeFocusCoords = false) => {
         backgroundScheduled = true;
         const wantSpecial = Date.now() - this.lastSpecialFeedMs >= 60_000;
-        const task = () => this.harvestServerlessBatch({ lat, lon, pairs, includeSpecial: wantSpecial });
+        const task = () => this.harvestServerlessBatch({
+          lat: includeFocusCoords ? lat : null,
+          lon: includeFocusCoords ? lon : null,
+          pairs,
+          includeSpecial: wantSpecial
+        });
         if (typeof scheduleBackground === 'function') {
           scheduleBackground(task);
         } else {
@@ -1532,19 +1638,33 @@ export class LiveAdsbClient {
       };
 
       if (this.hubFlights.size === 0) {
-        // Return first 2 hubs in ~0.5s instead of blocking response for several sequential pairs
-        await this._harvestOnePair({ lat, lon, _priority: true });
+        // Snap open-water default camera to nearest dense continental hub so first 2 cells return 200-400 aircraft in ~0.5s
+        const seedCell = this._resolveColdBootFocusCell(lat, lon);
+        await this._harvestOnePair(seedCell);
         this.viewportScans.set(this._viewportBucketKey(lat, lon), Date.now());
+        if (seedCell) {
+          this.viewportScans.set(this._viewportBucketKey(seedCell.lat, seedCell.lon), Date.now());
+        }
         this.lastServerlessHarvestMs = Date.now();
-        runBgBatch(5);
+        runBgBatch(12, false);
       } else {
         if (focus && this.needsViewportFetch(lat, lon)) {
           await this.fetchViewportImmediate(lat, lon);
         }
+        if (this.upstashUrl && this.upstashToken && Date.now() - this.lastFollowerRedisSyncMs >= 15_000) {
+          const syncTask = () => this.syncFromWarmStartIfStale(15_000);
+          if (typeof scheduleBackground === 'function') {
+            scheduleBackground(syncTask);
+          } else {
+            syncTask().catch(() => {});
+          }
+        }
         const needMoreCells = this.scannedCells.size < GLOBAL_LIVE_HUBS.length;
-        const cooldownMs = needMoreCells ? 5_000 : 10_000;
+        const forceImmediate = Boolean(this.needsImmediateRefresh);
+        const cooldownMs = forceImmediate ? 0 : (needMoreCells ? 4_500 : 10_000);
         if (Date.now() - this.lastServerlessHarvestMs >= cooldownMs) {
-          runBgBatch(needMoreCells ? 5 : 3);
+          this.needsImmediateRefresh = false;
+          runBgBatch(needMoreCells || forceImmediate ? 10 : 5, focus);
         }
       }
     } else {
@@ -1704,7 +1824,7 @@ export class LiveAdsbClient {
     }
     const hubs = [];
     for (const [id, entry] of this.activeHubCoverage.entries()) {
-      if (nowMs - entry.updatedAt <= 20 * 60_000) {
+      if (nowMs - entry.updatedAt <= 30 * 60_000) {
         hubs.push({ id, ...entry });
       }
     }
@@ -1734,12 +1854,19 @@ export class LiveAdsbClient {
     const baseMaxAgeMs = Math.max(this.hubRetentionMs, this.warmStartMaxAgeMs);
     const oceanicMaxAgeMs = Math.max(baseMaxAgeMs, this.oceanicRetentionMs);
     let restored = 0;
+    const staleCandidates = (this.serverless && !mergeOnly && this.hubFlights.size === 0) ? [] : null;
 
     const ingestItem = (item) => {
       if (!item?.icao24 || !item?.flight || typeof item.fetchedAt !== 'number') return;
       const ageMs = nowMs - item.fetchedAt;
       const maxAllowed = item.flight?.oceanicContact ? oceanicMaxAgeMs : baseMaxAgeMs;
-      if (ageMs < -5000 || ageMs > maxAllowed) return;
+      if (ageMs < -5000) return;
+      if (ageMs > maxAllowed) {
+        if (staleCandidates && ageMs <= 75 * 60_000) {
+          staleCandidates.push(item);
+        }
+        return;
+      }
       const existing = this.hubFlights.get(item.icao24);
       if (!existing || item.fetchedAt > existing.fetchedAt) {
         this.hubFlights.set(item.icao24, { flight: item.flight, fetchedAt: Math.min(nowMs, item.fetchedAt) });
@@ -1755,6 +1882,30 @@ export class LiveAdsbClient {
     if (hasObjectFlights) {
       for (let i = 0; i < data.flights.length; i++) {
         ingestItem(data.flights[i]);
+      }
+    }
+
+    // Serverless idle-gap bridge (30m-75m cron delay): seed high-altitude en-route cruise aircraft dead-reckoned
+    // forward for instant <100ms first paint while flagging needsImmediateRefresh for non-blocking background sweep.
+    if (restored === 0 && staleCandidates && staleCandidates.length > 0) {
+      if (typeof this.onFlightsObserved === 'function') {
+        this.onFlightsObserved(staleCandidates.map((it) => it.flight), savedAt);
+      }
+      const seedFetchedAt = nowMs - Math.floor(this.hubRetentionMs * 0.85);
+      for (let i = 0; i < staleCandidates.length && restored < 4500; i++) {
+        const it = staleCandidates[i];
+        const f = it.flight;
+        if (!f || f.onGround) continue;
+        if ((f.altitudeFt || 0) < 26000 || (f.speedKts || 0) < 350) continue;
+        const driftSec = Math.min(900, Math.max(0, (nowMs - it.fetchedAt) / 1000));
+        this.hubFlights.set(it.icao24, {
+          flight: deadReckonFlight(f, driftSec, 900),
+          fetchedAt: seedFetchedAt
+        });
+        restored++;
+      }
+      if (restored > 0) {
+        this.needsImmediateRefresh = true;
       }
     }
 
@@ -1776,12 +1927,12 @@ export class LiveAdsbClient {
         }
       }
     }
-    if (Array.isArray(data.scannedCells) && restored > 0) {
+    if (Array.isArray(data.scannedCells) && restored > 0 && !this.needsImmediateRefresh) {
       for (const id of data.scannedCells) {
         if (typeof id === 'string') this.scannedCells.add(id);
       }
     }
-    if (Array.isArray(data.scannedOceanicCorridors) && restored > 0) {
+    if (Array.isArray(data.scannedOceanicCorridors) && restored > 0 && !this.needsImmediateRefresh) {
       for (const id of data.scannedOceanicCorridors) {
         if (typeof id === 'string') this.scannedOceanicCorridors.add(id);
       }
@@ -1909,31 +2060,35 @@ export class LiveAdsbClient {
     }
   }
 
-  async _fetchJsonWithFailover(pathSuffix, timeoutMs = 5500) {
+  async _fetchJsonWithFailover(pathSuffix, timeoutMs = 5500, preferProvider = 'adsblol') {
     const now = Date.now();
-    const candidates = [];
-    if (now >= this.adsbLolBackoffUntilMs) {
-      candidates.push({ provider: 'adsblol', url: `${ADSBLOL_BASE_URL}${pathSuffix}` });
-    }
-    if (now >= this.adsbFiBackoffUntilMs) {
-      candidates.push({ provider: 'adsbfi', url: `${ADSBFI_V2_BASE_URL}${pathSuffix}` });
-    }
+    const order = preferProvider === 'adsbfi'
+      ? [
+          { provider: 'adsbfi', url: `${ADSBFI_V2_BASE_URL}${pathSuffix}`, backoff: this.adsbFiBackoffUntilMs },
+          { provider: 'adsblol', url: `${ADSBLOL_BASE_URL}${pathSuffix}`, backoff: this.adsbLolBackoffUntilMs }
+        ]
+      : [
+          { provider: 'adsblol', url: `${ADSBLOL_BASE_URL}${pathSuffix}`, backoff: this.adsbLolBackoffUntilMs },
+          { provider: 'adsbfi', url: `${ADSBFI_V2_BASE_URL}${pathSuffix}`, backoff: this.adsbFiBackoffUntilMs }
+        ];
+    const candidates = order.filter((item) => now >= (item.backoff || 0));
     if (candidates.length === 0) {
       return { ok: false, skipped: true, error: 'All single/special providers backed off', data: null, provider: null };
     }
 
+    const cushionMs = this.minProviderIntervalMs >= 100 ? 35 : 0;
     let lastErr = 'upstream unavailable';
     for (const c of candidates) {
       if (c.provider === 'adsbfi') {
-        const waitMs = this.minProviderIntervalMs - (Date.now() - this.lastAdsbFiCallMs);
+        const waitMs = this.minProviderIntervalMs + cushionMs - (Date.now() - this.lastAdsbFiCallMs);
         if (waitMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1200)));
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1600)));
         }
         this.lastAdsbFiCallMs = Date.now();
       } else if (c.provider === 'adsblol') {
-        const waitMs = this.minProviderIntervalMs - (Date.now() - this.lastAdsbLolCallMs);
+        const waitMs = this.minProviderIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
         if (waitMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1200)));
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1600)));
         }
         this.lastAdsbLolCallMs = Date.now();
       }
@@ -1955,6 +2110,11 @@ export class LiveAdsbClient {
         return { ok: true, provider: c.provider, data };
       } catch (err) {
         lastErr = err?.message || `${c.provider} fetch error`;
+      } finally {
+        if (this.minProviderIntervalMs >= 100) {
+          if (c.provider === 'adsbfi') this.lastAdsbFiCallMs = Date.now();
+          else this.lastAdsbLolCallMs = Date.now();
+        }
       }
     }
     return { ok: false, error: lastErr, data: null, provider: null };
@@ -2026,8 +2186,8 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Fetch global military (/mil) and emergency squawk (/sqk/7700|7600|7500) aircraft worldwide
-   * with automatic failover between adsb.lol v2 and adsb.fi v2 so Render shared-IP 429s never drop coverage.
+   * Fetch global military (/mil) and emergency squawk (/sqk/7700|7600|7500) aircraft worldwide.
+   * Splits load 50/50 across adsb.lol v2 (/mil) and adsb.fi v2 (/sqk) with automatic cross-failover.
    */
   async fetchGlobalSpecialFeeds() {
     const sqkList = ['7700', '7600', '7500'];
@@ -2040,7 +2200,7 @@ export class LiveAdsbClient {
     let usedProvider = null;
 
     this.upstreamCallCounts.special++;
-    const milRes = await this._fetchJsonWithFailover('/mil', 6500);
+    const milRes = await this._fetchJsonWithFailover('/mil', 6500, 'adsblol');
     if (milRes.ok) {
       usedProvider = milRes.provider;
       const list = Array.isArray(milRes.data?.ac) ? milRes.data.ac : (Array.isArray(milRes.data?.aircraft) ? milRes.data.aircraft : []);
@@ -2055,10 +2215,10 @@ export class LiveAdsbClient {
       }
     }
 
-    // Also poll emergency squawk (7700 on odd cycles, rotating 7600/7500 on even cycles)
+    // Also poll emergency squawk on adsb.fi v2 (automatic failover to adsb.lol if adsb.fi is backed off)
     const sqkToCheck = this.specialFeedCycle % 2 === 1 ? '7700' : sqk;
     this.upstreamCallCounts.special++;
-    const emRes = await this._fetchJsonWithFailover(`/sqk/${sqkToCheck}`, 5500);
+    const emRes = await this._fetchJsonWithFailover(`/sqk/${sqkToCheck}`, 5500, 'adsbfi');
     if (emRes.ok) {
       usedProvider = usedProvider || emRes.provider;
       const list = Array.isArray(emRes.data?.ac) ? emRes.data.ac : (Array.isArray(emRes.data?.aircraft) ? emRes.data.aircraft : []);

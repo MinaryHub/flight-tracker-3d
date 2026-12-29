@@ -2,15 +2,22 @@ name: Keep Global ADS-B & Oceanic Harvester Fresh
 
 on:
   schedule:
-    # Runs periodically to harvest global ADS-B hubs & keep Upstash oceanic anchors warm 24/7
-    - cron: '*/10 * * * *'
+    # Staggered 5-minute schedules keep all 103 global hubs + 22 oceanic corridors warm in Upstash Redis & Vercel Edge 24/7
+    - cron: '1,16,31,46 * * * *'
+    - cron: '6,21,36,51 * * * *'
+    - cron: '11,26,41,56 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: aeroglobe-keepalive
+  cancel-in-progress: false
 
 jobs:
   keepalive:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
-      - name: Harvest Vercel /api/cron/harvest (if VERCEL_APP_URL secret is set)
+      - name: Multi-wave global ADS-B & oceanic harvest + Edge CDN pre-warm
         env:
           VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -20,8 +27,38 @@ jobs:
             exit 0
           fi
           BASE="${VERCEL_APP_URL%/}"
-          if [ -n "$CRON_SECRET" ]; then
-            curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 55 -H "Authorization: Bearer ${CRON_SECRET}" "${BASE}/api/cron/harvest?pairs=8" && echo ""
-          else
-            curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 55 "${BASE}/api/cron/harvest?pairs=8" && echo ""
-          fi
+
+          harvest_wave() {
+            local pairs="${1:-21}"
+            if [ -n "$CRON_SECRET" ]; then
+              curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 58 \
+                -H "Authorization: Bearer ${CRON_SECRET}" \
+                "${BASE}/api/cron/harvest?pairs=${pairs}" && echo "" || true
+            else
+              curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 58 \
+                "${BASE}/api/cron/harvest?pairs=${pairs}" && echo "" || true
+            fi
+          }
+
+          warm_edge() {
+            curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&estimated=1&format=compact" -o /dev/null || true
+            curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&estimated=0&format=compact" -o /dev/null || true
+          }
+
+          # Cycle 1: Sweep 3 x 21 pairs = 126 cells (100% of 103 global hubs + 22 oceanic corridors)
+          harvest_wave 21
+          warm_edge
+          sleep 22
+          harvest_wave 21
+          warm_edge
+          sleep 22
+          harvest_wave 21
+          warm_edge
+
+          # Cycle 2: Gentle mid-window refresh 2m45s later to bridge GitHub Actions cron jitter
+          sleep 165
+          harvest_wave 18
+          warm_edge
+          sleep 22
+          harvest_wave 18
+          warm_edge

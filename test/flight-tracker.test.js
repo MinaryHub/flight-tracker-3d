@@ -2361,7 +2361,7 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v9/);
+  assert.match(swJs, /aeroglobe-static-v10/);
 });
 
 test('46. OCEANIC_CORRIDOR_HUBS interleaving, 25-min Satcom ADS-C/HFDL retention, and 150km coastal gateway mask eliminate oceanic blind spots', async () => {
@@ -2761,4 +2761,201 @@ test('50. 15,000-flight compact v2 Redis warm-start persists and restores 12,000
     globalThis.fetch = origFetch;
   }
 });
+
+test('51. Post-response provider spacing & 50/50 split special feeds (/mil on adsb.lol, /sqk on adsb.fi) prevent back-to-back HTTP 429 bursts', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const events = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      const startMs = Date.now();
+      // Simulate slow 85ms response transfer on adsb.lol
+      if (s.includes('adsb.lol')) {
+        await new Promise((r) => setTimeout(r, 85));
+      }
+      const endMs = Date.now();
+      events.push({ url: s, startMs, endMs });
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ac: [{ hex: 'ae5501', flight: 'RCH501 ', lat: 36.2, lon: 127.8, alt_baro: 33000, gs: 440, track: 90 }]
+          };
+        }
+      };
+    };
+
+    const client = new LiveAdsbClient({
+      serverless: true,
+      minProviderIntervalMs: 110
+    });
+
+    // 1) Split special feeds: /mil hits adsb.lol while /sqk hits adsb.fi without back-to-back adsb.lol collision
+    const sp = await client.fetchGlobalSpecialFeeds();
+    assert.equal(sp.ok, true);
+    assert.equal(events.length, 2);
+    assert.ok(events[0].url.includes('api.adsb.lol/v2/mil'), `Expected /mil on adsb.lol, got ${events[0].url}`);
+    assert.ok(events[1].url.includes('opendata.adsb.fi/api/v2/sqk/'), `Expected /sqk on adsb.fi, got ${events[1].url}`);
+
+    // 2) Next pair harvest must wait >= 110ms AFTER adsb.lol finished transferring (post-response spacing), not from startMs!
+    const prevLolEndMs = events[0].endMs;
+    await client._harvestOnePair();
+    const nextLol = events.find((e, idx) => idx >= 2 && e.url.includes('api.adsb.lol'));
+    assert.ok(nextLol, 'Expected adsb.lol hub request in next pair without jitter skip');
+    assert.ok(
+      nextLol.startMs - prevLolEndMs >= 105,
+      `Expected post-response spacing >=105ms after previous body end, got ${nextLol.startMs - prevLolEndMs}ms`
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('52. Incremental Redis checkpoints, lease renewal, open-water cold-boot snapping, idle-gap cruise seed, and 40-user stampede coalescing', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const redisKv = new Map();
+    let leaseRenewals = 0;
+    let warmStartSaves = 0;
+    let adsbUpstreamCalls = 0;
+
+    globalThis.fetch = async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('upstash.stampede')) {
+        if (opts.method === 'POST') {
+          const cmd = JSON.parse(opts.body);
+          if (cmd[0] === 'SET') {
+            const key = cmd[1];
+            const val = cmd[2];
+            const isNx = cmd.includes('NX');
+            const isXx = cmd.includes('XX');
+            if (isNx && redisKv.has(key)) {
+              return { ok: true, status: 200, async json() { return { result: null }; } };
+            }
+            if (isXx) {
+              if (!redisKv.has(key)) {
+                return { ok: true, status: 200, async json() { return { result: null }; } };
+              }
+              leaseRenewals++;
+            }
+            if (key.includes('live_warmstart')) warmStartSaves++;
+            redisKv.set(key, val);
+            return { ok: true, status: 200, async json() { return { result: 'OK' }; } };
+          }
+        }
+        const m = s.match(/\/get\/([^/?]+)/);
+        if (m) {
+          const key = decodeURIComponent(m[1]);
+          return { ok: true, status: 200, async json() { return { result: redisKv.get(key) ?? null }; } };
+        }
+      }
+      if (s.includes('adsb.fi') || s.includes('adsb.lol')) {
+        adsbUpstreamCalls++;
+        const idHex = (0x710000 + adsbUpstreamCalls).toString(16);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [
+                { hex: idHex, flight: `KAL${100 + adsbUpstreamCalls} `, lat: 37.45, lon: 126.45, alt_baro: 35000, gs: 480, track: 75 },
+                { hex: `${idHex}a`, flight: `AAR${100 + adsbUpstreamCalls} `, lat: 35.1, lon: 129.0, alt_baro: 34000, gs: 470, track: 80 },
+                { hex: `${idHex}b`, flight: `JJA${100 + adsbUpstreamCalls} `, lat: 33.5, lon: 126.5, alt_baro: 31000, gs: 440, track: 185 }
+              ]
+            };
+          }
+        };
+      }
+      if (s.startsWith('http://127.0.0.1:')) {
+        return origFetch(url, opts);
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const leader = new LiveAdsbClient({
+      serverless: true,
+      minProviderIntervalMs: 1,
+      upstashUrl: 'https://upstash.stampede',
+      upstashToken: 'tok'
+    });
+
+    // 1) Open-water default camera (32, 124 Yellow Sea) snaps to nearest dense continental hub on cold boot
+    const snapped = leader._resolveColdBootFocusCell(32.0, 124.0);
+    assert.ok(snapped && snapped.id, 'Expected open-water (32, 124) to snap to nearest dense continental hub');
+
+    // 2) Multi-pair harvest (8 pairs) performs mid-batch Redis checkpoint & XX lease renewal at pair 4
+    const batch = await leader.harvestServerlessBatch({ pairs: 8, includeSpecial: false });
+    assert.equal(batch.pairsCompleted, 8);
+    assert.equal(leaseRenewals, 1, 'Expected 1 mid-batch XX lease renewal at pair 4 of 8');
+    assert.equal(warmStartSaves, 1, 'Expected 1 mid-batch incremental Redis warm-start save at pair 4 of 8');
+    await leader.saveWarmStartState();
+
+    // 3) 40 simultaneous visitors hitting /api/flights coalesce cleanly with ZERO extra upstream calls while warm
+    const callsBeforeStampede = adsbUpstreamCalls;
+    const server = createAppServer({
+      serverless: true,
+      adsbClient: leader,
+      snapshotCacheMs: 3000,
+      flightsRateLimitPerMin: 200
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+      leader.lastServerlessHarvestMs = Date.now();
+      const responses = await Promise.all(
+        Array.from({ length: 40 }, (_, idx) =>
+          fetch(`http://127.0.0.1:${port}/api/flights?provider=opensky&estimated=1&format=compact`, {
+            headers: { 'X-Forwarded-For': `10.0.0.${(idx % 30) + 1}` }
+          })
+        )
+      );
+      assert.equal(responses.every((r) => r.status === 200), true);
+      assert.ok(responses[0].headers.get('cache-control').includes('stale-while-revalidate=60'));
+      assert.equal(adsbUpstreamCalls, callsBeforeStampede, '40 concurrent visitors must trigger 0 synchronous upstream calls');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+
+    // 4) Idle-gap bridge (45-minute cron delay): cold instance seeds high-altitude cruise flights (<100ms) + flags needsImmediateRefresh
+    const nowMs = Date.now();
+    const coldAfterGap = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+    const gapSeedCount = coldAfterGap.importLiveState({
+      version: 1,
+      savedAt: nowMs - 45 * 60_000,
+      flights: [
+        {
+          icao24: '71cc99',
+          fetchedAt: nowMs - 45 * 60_000,
+          flight: { icao24: '71cc99', callsign: 'KAL011', lat: 41.0, lon: 148.0, altitudeFt: 36000, speedKts: 490, speedMs: 252, heading: 65, onGround: false }
+        },
+        {
+          icao24: '71cc10',
+          fetchedAt: nowMs - 45 * 60_000,
+          flight: { icao24: '71cc10', callsign: 'LOW01', lat: 37.5, lon: 126.8, altitudeFt: 4500, speedKts: 180, speedMs: 92, heading: 270, onGround: false }
+        }
+      ]
+    }, nowMs);
+    assert.equal(gapSeedCount, 1, 'Only en-route high-altitude cruise jet should be bridged across 45m idle gap');
+    assert.equal(coldAfterGap.needsImmediateRefresh, true, 'Idle-gap bridge must trigger immediate background refresh');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('53. Zero-waterfall <head> __aeroglobeBootPromise prefetch, modulepreload, Edge-cached bootstrap, and multi-wave keepalive workflow', async () => {
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const keepaliveYml = fs.readFileSync(new URL('../.github/workflows/keepalive.yml', import.meta.url), 'utf8');
+
+  assert.match(html, /rel="modulepreload"\s+href="\.\/app\.js"/);
+  assert.match(html, /window\.__aeroglobeBootPromise\s*=\s*fetch\(/);
+  assert.match(html, /\/api\/flights\?provider=opensky&estimated=1&format=compact/);
+  assert.match(appJs, /window\.__aeroglobeBootPromise/);
+  assert.match(appJs, /fetchBackendOnce\(\{\s*focus:\s*false,\s*isBootstrap:\s*true\s*\}\)/);
+  assert.match(keepaliveYml, /harvest_wave\s+21/);
+  assert.match(keepaliveYml, /warm_edge/);
+});
+
 
