@@ -469,8 +469,11 @@ export class LiveAdsbClient {
     this.lastViewportFetchMs = 0;
     this.inFlightViewport = null;
 
-    // Strict global upstream rate guard (<= 1 req / 1.2s per provider regardless of visitor count)
+    // Strict global upstream rate guard (<= 1 req / 1.2s on adsb.fi, <= 1 req / 2.2s on adsb.lol cloud NAT IPs)
     this.minProviderIntervalMs = Number(options.minProviderIntervalMs || 1200);
+    this.minAdsbLolIntervalMs = Number(
+      options.minAdsbLolIntervalMs ?? (options.minProviderIntervalMs ? this.minProviderIntervalMs : 2200)
+    );
     this.viewportCooldownMs = Number(options.viewportCooldownMs ?? (this.minProviderIntervalMs >= 100 ? 4000 : 0));
     this.lastAdsbFiCallMs = 0;
     this.lastAdsbLolCallMs = 0;
@@ -990,7 +993,7 @@ export class LiveAdsbClient {
     if (now < this.adsbLolBackoffUntilMs) {
       return { ok: false, skipped: true, source: 'adsblol', error: 'adsb.lol 429 백오프 대기 중', flights: [] };
     }
-    if (now - this.lastAdsbLolCallMs < this.minProviderIntervalMs) {
+    if (now - this.lastAdsbLolCallMs < this.minAdsbLolIntervalMs) {
       return { ok: false, skipped: true, source: 'adsblol', error: 'adsb.lol 전역 속도 제한', flights: [] };
     }
     this.lastAdsbLolCallMs = now;
@@ -1308,8 +1311,9 @@ export class LiveAdsbClient {
       const waitFi = tCheck >= (this.adsbFiBackoffUntilMs || 0)
         ? Math.max(0, this.minProviderIntervalMs + 35 - (tCheck - this.lastAdsbFiCallMs))
         : 0;
-      const waitLol = tCheck >= (this.adsbLolBackoffUntilMs || 0)
-        ? Math.max(0, this.minProviderIntervalMs + 35 - (tCheck - this.lastAdsbLolCallMs))
+      const symmetricLol = this.minAdsbLolIntervalMs <= this.minProviderIntervalMs + 100;
+      const waitLol = symmetricLol && tCheck >= (this.adsbLolBackoffUntilMs || 0)
+        ? Math.max(0, this.minAdsbLolIntervalMs + 35 - (tCheck - this.lastAdsbLolCallMs))
         : 0;
       const waitMax = Math.max(waitFi, waitLol);
       if (waitMax > 0 && waitMax <= 1650) {
@@ -1319,7 +1323,10 @@ export class LiveAdsbClient {
 
     const nowStart = Date.now();
     const fiReady = nowStart >= (this.adsbFiBackoffUntilMs || 0);
-    const lolReady = nowStart >= (this.adsbLolBackoffUntilMs || 0);
+    const lolReady = nowStart >= (this.adsbLolBackoffUntilMs || 0) &&
+      (this.minAdsbLolIntervalMs <= this.minProviderIntervalMs + 100 ||
+        this.lastAdsbLolCallMs === 0 ||
+        nowStart - this.lastAdsbLolCallMs >= this.minAdsbLolIntervalMs);
 
     let cellA = null;
     if (fiReady) {
@@ -2086,9 +2093,9 @@ export class LiveAdsbClient {
         }
         this.lastAdsbFiCallMs = Date.now();
       } else if (c.provider === 'adsblol') {
-        const waitMs = this.minProviderIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
+        const waitMs = this.minAdsbLolIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
         if (waitMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1600)));
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, 2400)));
         }
         this.lastAdsbLolCallMs = Date.now();
       }
