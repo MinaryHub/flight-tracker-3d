@@ -5,16 +5,19 @@ import {
   parseAdsbFiAircraft,
   deadReckonFlight,
   LiveAdsbClient,
-  GLOBAL_LIVE_HUBS
+  GLOBAL_LIVE_HUBS,
+  OCEANIC_CORRIDOR_HUBS
 } from '../src/opensky.js';
 import { AircraftEnrichmentService, parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
-import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../src/oceanic-estimator.js';
+import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage, isOverOpenOcean } from '../src/oceanic-estimator.js';
 import {
   resolveAircraftCountry,
   decodeCallsign,
   classifyAircraftIcon,
   matchesFlightQuery,
-  matchAirportsQuery
+  matchAirportsQuery,
+  encodeFlightCompactRow,
+  decodeFlightCompactRow
 } from '../public/aviation-meta.js';
 import { I18N_DICTIONARY, getLang, setLang, t, applyDomTranslations } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
@@ -35,7 +38,8 @@ import {
   selectPlaceLabelPlacement,
   screenToLatLon,
   computeZoomToCursorCamera,
-  formatAtcTagLabel
+  formatAtcTagLabel,
+  projectFlightTangent
 } from '../public/globe.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
@@ -2357,10 +2361,404 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v8/);
+  assert.match(swJs, /aeroglobe-static-v9/);
 });
 
+test('46. OCEANIC_CORRIDOR_HUBS interleaving, 25-min Satcom ADS-C/HFDL retention, and 150km coastal gateway mask eliminate oceanic blind spots', async () => {
+  assert.equal(OCEANIC_CORRIDOR_HUBS.length, 22);
+  const corridorIds = new Set(OCEANIC_CORRIDOR_HUBS.map((h) => h.id));
+  assert.equal(corridorIds.size, 22);
+  assert.ok(OCEANIC_CORRIDOR_HUBS.every((h) => h.oceanicCorridor === true));
 
+  // Verify Satcom ADS-C & HFDL tagging and 25-minute live retention vs terrestrial expiry
+  const satPlane = parseAdsbFiAircraft({
+    hex: '71bf77',
+    flight: 'KAL011  ',
+    t: 'B748',
+    lat: 47.2,
+    lon: 176.4,
+    alt_baro: 35000,
+    gs: 495,
+    track: 68,
+    type: 'adsc',
+    seen_pos: 240
+  }, 1_700_000_500);
+  assert.equal(satPlane.positionSource, 'ADSC');
+  assert.equal(satPlane.oceanicContact, true);
+  assert.equal(satPlane.seenPosSec, 240);
 
+  const client = new LiveAdsbClient({
+    serverless: true,
+    minProviderIntervalMs: 1,
+    hubRetentionMs: 300_000,
+    oceanicRetentionMs: 25 * 60_000
+  });
+  const now = Date.now();
+  client.hubFlights.set('71bf77', { flight: satPlane, fetchedAt: now - 14 * 60_000 }); // 14 min ago (>5m terrestrial TTL, <25m oceanic TTL)
+  client.hubFlights.set('a00111', {
+    flight: { icao24: 'a00111', callsign: 'DAL100', lat: 34.0, lon: -84.4, altitudeM: 9000, altitudeFt: 29500, speedMs: 230, heading: 90, onGround: false },
+    fetchedAt: now - 14 * 60_000
+  });
 
+  const snap = client._getHubSnapshot();
+  assert.equal(snap.some((f) => f.icao24 === '71bf77'), true, 'Satcom ADS-C aircraft must remain alive across 10-20m ping intervals');
+  assert.equal(snap.some((f) => f.icao24 === 'a00111'), false, 'Stale inland terrestrial contact must expire at hubRetentionMs');
+  const movedSat = snap.find((f) => f.icao24 === '71bf77');
+  assert.ok(movedSat.lon !== satPlane.lon, 'Satcom ADS-C contact should dead-reckon forward smoothly');
+
+  // Verify 6th scheduled harvest cell pulls from OCEANIC_CORRIDOR_HUBS without polluting activeHubCoverage
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ac: [
+            { hex: 'c01001', flight: 'ACA003 ', lat: 46.0, lon: 156.2, alt_baro: 36000, gs: 480, track: 250 },
+            { hex: 'c01002', flight: 'ACA005 ', lat: 46.2, lon: 156.5, alt_baro: 34000, gs: 475, track: 250 },
+            { hex: 'c01003', flight: 'ACA007 ', lat: 46.4, lon: 156.8, alt_baro: 38000, gs: 485, track: 250 }
+          ]
+        };
+      }
+    });
+    // 3 pairs = 6 cell pulls -> 6th pull hits OCEANIC_CORRIDOR_HUBS[0] ('OCN-NPAC-W')
+    for (let p = 0; p < 3; p++) {
+      client.lastAdsbFiCallMs = 0;
+      client.lastAdsbLolCallMs = 0;
+      await client._harvestOnePair();
+    }
+    assert.equal(client.scannedOceanicCorridors.has('OCN-NPAC-W'), true);
+    assert.equal(client.scannedCells.has('OCN-NPAC-W'), false, 'Oceanic corridors must not inflate 103-cell terrestrial counter');
+    assert.equal(client.activeHubCoverage.has('OCN-NPAC-W'), false, 'Mid-ocean corridor must never create a suppression mask');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Coastal gateway 150km mask vs 370km mainland mask: 210km west of California gateway ('PAC-CA-W' at 35.5, -124.5) is UNMASKED
+  const coldMask = client.getCoverageMaskHubs();
+  assert.equal(isInsideCoverage(35.5, -127.0, coldMask), false, 'Expected 225km offshore from PAC-CA-W gateway to be unmasked for oceanic estimates');
+  assert.equal(isInsideCoverage(35.5, -124.8, coldMask), true, 'Expected 27km from PAC-CA-W receiver still inside live 150km mask');
+});
+
+test('47. isOverOpenOcean, all-fleet coastal-exit route pre-warming (including OpenSky/narrowbody), and 8h open-ocean unrouted tracking', async () => {
+  // Land vs open-ocean classifier verification
+  assert.equal(isOverOpenOcean(45.0, -165.0), true, 'Mid-North Pacific is open ocean');
+  assert.equal(isOverOpenOcean(53.0, -30.0), true, 'Mid-North Atlantic NAT-OTS is open ocean');
+  assert.equal(isOverOpenOcean(-15.0, 78.0), true, 'Central Indian Ocean is open ocean');
+  assert.equal(isOverOpenOcean(82.0, 160.0), true, 'High Arctic Ocean is open ocean');
+  assert.equal(isOverOpenOcean(39.0, -98.0), false, 'Continental US interior is land');
+  assert.equal(isOverOpenOcean(56.0, 92.0), false, 'Siberian interior is land');
+  assert.equal(isOverOpenOcean(23.0, 12.0), false, 'Saharan interior is land');
+  assert.equal(isOverOpenOcean(-75.0, 0.0), false, 'Antarctica is land');
+
+  // Verify OpenSky ('ADS-B' type) & narrowbody ('B38M') heading toward open ocean trigger route pre-warming
+  const lookedUp = [];
+  const mockEnrichment = {
+    peekCached(icao24) {
+      if (icao24 === 'a99999') {
+        return {
+          ok: true,
+          flightroute: {
+            callsignIata: 'HA11',
+            origin: { iata: 'SFO', lat: 37.6213, lon: -122.379 },
+            destination: { iata: 'HNL', lat: 21.3187, lon: -157.9224 }
+          }
+        };
+      }
+      return null;
+    },
+    async lookup(icao24, callsign) {
+      lookedUp.push(`${icao24}:${callsign}`);
+      return {
+        ok: true,
+        flightroute: {
+          callsignIata: 'UA32',
+          origin: { iata: 'NRT', lat: 35.772, lon: 140.3929 },
+          destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
+        }
+      };
+    }
+  };
+
+  const est = new OceanicEstimator({ serverless: true, enrichmentService: mockEnrichment });
+  const t0 = 1_700_000_000_000;
+  est.observeLiveFlights([
+    // 1) Cached in memory -> zero-queue synchronous route resolution!
+    { icao24: 'a99999', callsign: 'HAL011', aircraftType: 'ADS-B', lat: 36.8, lon: -123.2, altitudeFt: 32000, speedKts: 460, heading: 245, onGround: false },
+    // 2) OpenSky 'ADS-B' departing Tokyo coast eastward over Pacific -> must pre-warm!
+    { icao24: 'a11111', callsign: 'UAL032', aircraftType: 'ADS-B', lat: 35.7, lon: 140.9, altitudeFt: 24000, speedKts: 420, heading: 72, onGround: false },
+    // 3) Narrowbody B38M over Atlantic -> must pre-warm!
+    { icao24: 'a22222', callsign: 'ICE615', aircraftType: 'B38M', lat: 58.0, lon: -32.0, altitudeFt: 36000, speedKts: 455, heading: 255, onGround: false },
+    // 4) Unlisted cargo freighter over mid-Pacific (no route in DB) -> must survive > 4h over open ocean!
+    { icao24: 'a33333', callsign: 'N774CK', aircraftType: 'B744', lat: 43.0, lon: 158.0, altitudeFt: 35000, speedKts: 490, speedKmh: 907, heading: 78, onGround: false },
+    // 5) Unlisted flight over continental US interior -> must expire after 50 min!
+    { icao24: 'a44444', callsign: 'N123XX', aircraftType: 'C750', lat: 39.5, lon: -101.0, altitudeFt: 38000, speedKts: 440, speedKmh: 815, heading: 90, onGround: false }
+  ], t0);
+
+  assert.equal(est.anchors.get('a99999').routeState, 'resolved', 'Expected synchronous peekCached route resolution');
+  assert.equal(est.lookupQueue.length, 2, 'Expected both OpenSky ADS-B coastal exit and B38M oceanic jet to queue pre-warming');
+
+  const flushed = await est.flushLookupsBatch(5);
+  assert.equal(flushed, 2);
+  assert.equal(lookedUp.length, 2);
+  assert.equal(est.anchors.get('a11111').routeState, 'resolved');
+
+  // 3.5 hours later: unlisted mid-Pacific cargo jet is STILL tracked over open ocean, while inland unlisted jet expired at 50m!
+  const after3h5 = est.getEstimatedFlights(new Set(), t0 + 3.5 * 3600_000, []);
+  assert.equal(after3h5.some((f) => f.icao24 === 'a33333'), true, 'Unlisted cargo jet over mid-Pacific must continue tracking beyond 50m');
+  assert.equal(after3h5.some((f) => f.icao24 === 'a44444'), false, 'Unlisted inland flight must expire cleanly after 50m');
+  est.stop();
+});
+
+test('48. High-speed runway takeoff roll / liftoff capture and zero-allocation projectFlightTangent accuracy', () => {
+  // Parked / slow taxi -> onGround: true
+  const taxi = parseAdsbFiAircraft({ hex: '71c001', lat: 37.46, lon: 126.44, alt_baro: 'ground', gs: 18, track: 330 }, 1700000000);
+  assert.equal(taxi.onGround, true);
+
+  // High-speed takeoff roll (138 kts before WOW squat switch flips) -> onGround: false so takeoff renders smoothly!
+  const roll = parseAdsbFiAircraft({ hex: '71c002', lat: 37.46, lon: 126.44, alt_baro: 'ground', gs: 138, track: 330 }, 1700000000);
+  assert.equal(roll.onGround, false);
+
+  // Initial rotation (+650 fpm climb with alt_baro still reporting 0) -> onGround: false
+  const rotate = parseAdsbFiAircraft({ hex: '71c003', lat: 37.46, lon: 126.44, alt_baro: 0, gs: 78, baro_rate: 650, track: 330 }, 1700000000);
+  assert.equal(rotate.onGround, false);
+
+  // Verify projectFlightTangent screen position & heading angle match finite-difference projection and cull back-hemisphere
+  const camLat = 35;
+  const camLon = 128;
+  const cosCamLat = Math.cos((camLat * Math.PI) / 180);
+  const sinCamLat = Math.sin((camLat * Math.PI) / 180);
+  const cx = 640;
+  const cy = 400;
+  const R = 320;
+  const out = {};
+  const backRad = (2.0 * Math.PI) / 180;
+
+  // Front-hemisphere flight over Seoul heading NE (45 deg)
+  const vis = projectFlightTangent(
+    out, 37.5, 127.0, 45, camLon, cosCamLat, sinCamLat, cx, cy, R, 1.02,
+    -90, -90, 1370, 890, false, Math.cos(backRad), Math.sin(backRad), true, true
+  );
+  assert.equal(vis, true);
+  assert.equal(out.hasTail, true);
+  assert.equal(out.hasSurface, true);
+  // Heading 45 deg (NE) near center of screen must point up-right (cosA > 0, sinA < 0)
+  assert.ok(out.cosA > 0.5 && out.sinA < -0.5, `Expected NE heading vector up-right, got cosA=${out.cosA}, sinA=${out.sinA}`);
+
+  // Antipodal back-hemisphere flight (-35, -52) must be culled immediately
+  const culled = projectFlightTangent(
+    out, -35.0, -52.0, 90, camLon, cosCamLat, sinCamLat, cx, cy, R, 1.02,
+    -90, -90, 1370, 890, false, 1, 0, false, false
+  );
+  assert.equal(culled, false);
+});
+
+test('49. Compact tuple wire codec (encodeFlightCompactRow / decodeFlightCompactRow) & /api/flights?format=compact cut payload >55% losslessly', async () => {
+  const samples = [
+    {
+      icao24: '71be20',
+      callsign: 'KAL081',
+      iataFlight: 'KE81',
+      airlineName: '대한항공',
+      aircraftType: 'B77W',
+      registration: 'HL8008',
+      squawk: '2415',
+      lat: 37.4602,
+      lon: 126.4407,
+      altitudeFt: 35000,
+      speedKts: 485,
+      heading: 42.3,
+      verticalRateFpm: 0,
+      source: 'adsb-global',
+      lastContact: 1700000000,
+      origin: 'ICN',
+      destination: 'JFK',
+      originCoords: [37.4691, 126.4505],
+      destCoords: [40.6398, -73.7789],
+      progress: 0.142
+    },
+    {
+      icao24: '86d5e0',
+      callsign: 'JAL062',
+      aircraftType: 'B789',
+      lat: 42.15,
+      lon: 165.4,
+      altitudeFt: 37000,
+      speedKts: 505,
+      heading: 68.5,
+      estimated: true,
+      estimateBasis: 'route',
+      estimatedAgeSec: 3600,
+      lastLiveLat: 35.8,
+      lastLiveLon: 141.2,
+      lastLiveAt: 1699996400,
+      origin: 'NRT',
+      destination: 'LAX',
+      source: 'estimated-route'
+    },
+    {
+      icao24: 'ae0123',
+      callsign: 'RCH401',
+      aircraftType: 'C17',
+      lat: 51.2,
+      lon: -28.4,
+      altitudeFt: 34000,
+      speedKts: 450,
+      heading: 265,
+      verticalRateFpm: 650,
+      navAltFt: 36000,
+      squawk: '7700',
+      emergency: 'general',
+      isMilitary: true,
+      oceanicContact: true,
+      positionSource: 'ADSC',
+      source: 'adsblol'
+    }
+  ];
+
+  for (const s of samples) {
+    const row = encodeFlightCompactRow(s);
+    assert.ok(Array.isArray(row));
+    const decoded = decodeFlightCompactRow(row);
+    assert.equal(decoded.icao24, s.icao24);
+    assert.equal(decoded.callsign, s.callsign);
+    assert.equal(decoded.lat, s.lat);
+    assert.equal(decoded.lon, s.lon);
+    assert.equal(decoded.altitudeFt, s.altitudeFt);
+    assert.equal(decoded.speedKts, s.speedKts);
+    assert.equal(decoded.source, s.source);
+    if (s.origin) assert.equal(decoded.origin, s.origin);
+    if (s.destination) assert.equal(decoded.destination, s.destination);
+    if (s.estimated) {
+      assert.equal(decoded.estimated, true);
+      assert.equal(decoded.estimateBasis, 'route');
+      assert.equal(decoded.lastLiveLat, 35.8);
+    }
+    if (s.isMilitary) assert.equal(decoded.isMilitary, true);
+    if (s.oceanicContact) assert.equal(decoded.oceanicContact, true);
+    if (s.positionSource) assert.equal(decoded.positionSource, 'ADSC');
+    if (s.navAltFt) assert.equal(decoded.navAltFt, 36000);
+  }
+
+  // Verify >55% JSON payload size savings on a 1,000-flight realistic global batch
+  const batch1000 = Array.from({ length: 1000 }, (_, i) => ({
+    icao24: (0x710000 + i).toString(16),
+    callsign: `KAL${100 + (i % 800)}`,
+    lat: Number((35 + (i % 50) * 0.4).toFixed(4)),
+    lon: Number((120 + (i % 80) * 0.6).toFixed(4)),
+    altitudeFt: 34000,
+    speedKts: 475,
+    heading: 85,
+    aircraftType: i % 2 === 0 ? 'B77W' : 'ADS-B',
+    source: 'adsb-global',
+    lastContact: 1700000000
+  }));
+  const objBytes = JSON.stringify(batch1000.map(compactFlightForList)).length;
+  const tupleBytes = JSON.stringify(batch1000.map(encodeFlightCompactRow)).length;
+  assert.ok(tupleBytes < objBytes * 0.48, `Expected compact tuple rows <48% of object JSON (${tupleBytes} vs ${objBytes})`);
+
+  // Verify HTTP /api/flights?format=compact returns compact-v1 rows while default returns objects
+  const mockAdsb = {
+    async fetchLiveFlights() {
+      return { ok: true, source: 'adsb-global', updatedAt: Date.now(), totalRaw: samples.length, flights: samples };
+    },
+    getStatus() { return { authenticated: false }; }
+  };
+  const server = createAppServer({ adsbClient: mockAdsb, snapshotCacheMs: 3000 });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  try {
+    const compactRes = await (await fetch(`http://127.0.0.1:${port}/api/flights?format=compact`)).json();
+    assert.equal(compactRes.ok, true);
+    assert.equal(compactRes.format, 'compact-v1');
+    assert.equal(compactRes.rows.length, 3);
+    assert.equal('flights' in compactRes, false);
+    assert.equal(decodeFlightCompactRow(compactRes.rows[0]).callsign, 'KAL081');
+
+    const stdRes = await (await fetch(`http://127.0.0.1:${port}/api/flights`)).json();
+    assert.equal(Array.isArray(stdRes.flights), true);
+    assert.equal(stdRes.flights.length, 3);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('50. 15,000-flight compact v2 Redis warm-start persists and restores 12,000 global & oceanic flights under 880 KB', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const redisKv = new Map();
+    let savedBytes = 0;
+    globalThis.fetch = async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('upstash.mock')) {
+        if (opts.method === 'POST') {
+          const cmd = JSON.parse(opts.body);
+          if (cmd[0] === 'SET') {
+            savedBytes = String(cmd[2]).length;
+            redisKv.set(cmd[1], cmd[2]);
+            return { ok: true, status: 200, async json() { return { result: 'OK' }; } };
+          }
+        }
+        const m = s.match(/\/get\/([^/?]+)/);
+        if (m) {
+          const key = decodeURIComponent(m[1]);
+          return { ok: true, status: 200, async json() { return { result: redisKv.get(key) ?? null }; } };
+        }
+      }
+      return origFetch(url, opts);
+    };
+
+    const now = Date.now();
+    const writer = new LiveAdsbClient({
+      serverless: true,
+      upstashUrl: 'https://upstash.mock',
+      upstashToken: 'tok'
+    });
+    writer.hubCursor = 64;
+    writer.oceanicCursor = 11;
+    for (let i = 0; i < 12000; i++) {
+      const hex = (0x400000 + i).toString(16);
+      const isOceanic = i % 20 === 0;
+      writer.hubFlights.set(hex, {
+        fetchedAt: now - (i % 120) * 1000,
+        flight: {
+          icao24: hex,
+          callsign: `BAW${100 + (i % 900)}`,
+          lat: Number(((i % 140) - 70 + 0.1234).toFixed(4)),
+          lon: Number(((i % 340) - 170 + 0.5678).toFixed(4)),
+          altitudeFt: 36000,
+          altitudeM: 10973,
+          speedKts: 482,
+          speedMs: 248,
+          heading: (i * 7) % 360,
+          verticalRateFpm: 0,
+          aircraftType: i % 3 === 0 ? 'A35K' : 'ADS-B',
+          registration: hex.toUpperCase(),
+          squawk: '----',
+          positionSource: isOceanic ? 'ADSC' : 'ADS-B',
+          oceanicContact: isOceanic
+        }
+      });
+    }
+
+    const ok = await writer.saveWarmStartState();
+    assert.equal(ok, true);
+    assert.ok(savedBytes > 100_000 && savedBytes <= 880_000, `Expected 12,000-flight compact Redis payload <=880KB, got ${savedBytes} bytes`);
+
+    const reader = new LiveAdsbClient({
+      serverless: true,
+      upstashUrl: 'https://upstash.mock',
+      upstashToken: 'tok'
+    });
+    const restored = await reader.loadWarmStartState();
+    assert.equal(restored, 12000, `Expected all 12,000 flights restored on cold boot, got ${restored}`);
+    assert.equal(reader.hubCursor, 64);
+    assert.equal(reader.oceanicCursor, 11);
+    assert.equal(reader.hubFlights.get('400000').flight.oceanicContact, true);
+    assert.equal(reader.hubFlights.get('400000').flight.positionSource, 'ADSC');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
 

@@ -7,7 +7,9 @@ import { AIRPORTS } from './airports.js';
 import { LiveAdsbClient } from './opensky.js';
 import { AircraftEnrichmentService } from './enrichment.js';
 import { OceanicEstimator } from './oceanic-estimator.js';
-import { matchesFlightQuery } from '../public/aviation-meta.js';
+import { matchesFlightQuery, encodeFlightCompactRow, decodeFlightCompactRow } from '../public/aviation-meta.js';
+
+export { encodeFlightCompactRow, decodeFlightCompactRow };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -150,9 +152,11 @@ function sendJson(req, res, status, payload, extraHeaders = {}) {
   res.end(jsonBuf);
 }
 
-function sendPreEncoded(req, res, status, entry) {
-  const useGzip = entry.gzipBuf && clientAcceptsGzip(req);
-  const body = useGzip ? entry.gzipBuf : entry.jsonBuf;
+function sendPreEncoded(req, res, status, entry, { compact = false } = {}) {
+  const jsonTarget = (compact && entry.compactJsonBuf) ? entry.compactJsonBuf : entry.jsonBuf;
+  const gzipTarget = (compact && entry.compactJsonBuf) ? entry.compactGzipBuf : entry.gzipBuf;
+  const useGzip = gzipTarget && clientAcceptsGzip(req);
+  const body = useGzip ? gzipTarget : jsonTarget;
   const cacheControl = entry.payload?.ok
     ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10'
     : 'no-store';
@@ -263,6 +267,7 @@ export function compactFlightForList(f) {
   if (f.category) out.category = f.category;
   if (f.emergency) out.emergency = f.emergency;
   if (f.isMilitary === true) out.isMilitary = true;
+  if (f.oceanicContact === true) out.oceanicContact = true;
   if (f.source === 'opensky' && f.originCountry) out.originCountry = f.originCountry;
 
   if (f.estimated === true) {
@@ -280,6 +285,41 @@ export function compactFlightForList(f) {
   if (f.progress != null) out.progress = f.progress;
 
   return out;
+}
+
+function buildSnapshotEntry(payload) {
+  const flights = Array.isArray(payload.flights) ? payload.flights : [];
+  const listPayload = {
+    ...payload,
+    flights: flights.map(compactFlightForList)
+  };
+  const jsonBuf = Buffer.from(JSON.stringify(listPayload), 'utf8');
+  const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
+
+  const { flights: _omit, ...meta } = payload;
+  const rows = [];
+  for (let i = 0; i < flights.length; i++) {
+    const row = encodeFlightCompactRow(flights[i]);
+    if (row) rows.push(row);
+  }
+  const compactPayload = {
+    ...meta,
+    format: 'compact-v1',
+    rows
+  };
+  const compactJsonBuf = Buffer.from(JSON.stringify(compactPayload), 'utf8');
+  const compactGzipBuf = compactJsonBuf.length >= 1024 ? zlib.gzipSync(compactJsonBuf, { level: 5 }) : null;
+
+  return {
+    at: Date.now(),
+    payload: listPayload,
+    compactPayload,
+    fullPayload: payload,
+    jsonBuf,
+    gzipBuf,
+    compactJsonBuf,
+    compactGzipBuf
+  };
 }
 
 export function createRequestHandler(options = {}) {
@@ -418,7 +458,7 @@ export function createRequestHandler(options = {}) {
           : (typeof adsbClient.getActiveCoverageHubs === 'function'
             ? adsbClient.getActiveCoverageHubs()
             : null);
-        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs, { maxHeadingEstimates: 120 });
+        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs, { maxHeadingEstimates: 800 });
         estimatedCount = estimated.length;
         if (estimatedCount > 0) {
           combinedFlights = [...result.flights, ...estimated];
@@ -437,9 +477,9 @@ export function createRequestHandler(options = {}) {
           }
           if (batchRes?.leasedByOther) return;
           if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
-            Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 20_000) {
+            Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
             oceanicEstimator.lastBackgroundLookupMs = Date.now();
-            await oceanicEstimator.flushLookupsBatch(2).catch(() => {});
+            await oceanicEstimator.flushLookupsBatch(5).catch(() => {});
           }
           await persistServerlessState(false);
         };
@@ -563,9 +603,9 @@ export function createRequestHandler(options = {}) {
           const hRes = await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: 3, includeSpecial: wantSpecial });
           if (!hRes?.leasedByOther) {
             if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
-              Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 20_000) {
+              Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
               oceanicEstimator.lastBackgroundLookupMs = Date.now();
-              await oceanicEstimator.flushLookupsBatch(2).catch(() => {});
+              await oceanicEstimator.flushLookupsBatch(5).catch(() => {});
             }
             await persistServerlessState(false);
           }
@@ -581,13 +621,7 @@ export function createRequestHandler(options = {}) {
 
     const work = (async () => {
       const payload = await resolveLiveFlights(params, scheduleBackground);
-      const listPayload = {
-        ...payload,
-        flights: Array.isArray(payload.flights) ? payload.flights.map(compactFlightForList) : []
-      };
-      const jsonBuf = Buffer.from(JSON.stringify(listPayload), 'utf8');
-      const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
-      const entry = { at: Date.now(), payload: listPayload, fullPayload: payload, jsonBuf, gzipBuf };
+      const entry = buildSnapshotEntry(payload);
       // Only cache healthy snapshots so outage states & recovery stay instantaneous
       if (snapshotCacheMs > 0 && payload.ok) {
         snapshotCache.set(cacheKey, entry);
@@ -626,13 +660,7 @@ export function createRequestHandler(options = {}) {
         { provider: 'adsbfi', lat: latQ, lon: lonQ, dist: distQ, includeEstimated: false, focus: Boolean(params.focus) },
         scheduleBackground
       );
-      const listPayload = {
-        ...payload,
-        flights: Array.isArray(payload.flights) ? payload.flights.map(compactFlightForList) : []
-      };
-      const jsonBuf = Buffer.from(JSON.stringify(listPayload), 'utf8');
-      const gzipBuf = jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 5 }) : null;
-      const entry = { at: Date.now(), payload: listPayload, fullPayload: payload, jsonBuf, gzipBuf };
+      const entry = buildSnapshotEntry(payload);
       if (snapshotCacheMs > 0 && payload.ok) {
         if (snapshotCache.size >= 40) {
           const oldest = snapshotCache.keys().next().value;
@@ -755,7 +783,7 @@ export function createRequestHandler(options = {}) {
         }
         let routesResolved = 0;
         if (typeof oceanicEstimator.flushLookupsBatch === 'function') {
-          routesResolved = await oceanicEstimator.flushLookupsBatch(4);
+          routesResolved = await oceanicEstimator.flushLookupsBatch(8);
         }
         const persisted = await persistServerlessState(true);
         return sendJson(req, res, 200, {
@@ -817,6 +845,7 @@ export function createRequestHandler(options = {}) {
         const includeEstimated = estParam === '1' || estParam === 'true';
         const focusParam = reqUrl.searchParams.get('focus');
         const focus = focusParam === '1' || focusParam === 'true';
+        const wantCompact = reqUrl.searchParams.get('format') === 'compact';
 
         // Fast path: pre-serialized + pre-gzipped global/local snapshot shared across all concurrent visitors!
         const entry = provider === 'adsbfi'
@@ -824,11 +853,26 @@ export function createRequestHandler(options = {}) {
           : await getCachedGlobalSnapshot({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
 
         if (!q) {
-          return sendPreEncoded(req, res, 200, entry);
+          return sendPreEncoded(req, res, 200, entry, { compact: wantCompact });
         }
 
         const sourcePayload = entry.fullPayload || entry.payload;
-        const filtered = filterFlights(sourcePayload.flights, q).map(compactFlightForList);
+        const matched = filterFlights(sourcePayload.flights, q);
+        if (wantCompact) {
+          const { flights: _omit, ...meta } = entry.payload;
+          const rows = matched.map(encodeFlightCompactRow).filter(Boolean);
+          return sendJson(req, res, 200, {
+            ...meta,
+            format: 'compact-v1',
+            count: rows.length,
+            totalCount: sourcePayload.flights.length,
+            rows
+          }, {
+            'Cache-Control': sourcePayload.ok ? 'public, max-age=2, s-maxage=4, stale-while-revalidate=10' : 'no-store'
+          });
+        }
+
+        const filtered = matched.map(compactFlightForList);
         return sendJson(req, res, 200, {
           ...entry.payload,
           count: filtered.length,

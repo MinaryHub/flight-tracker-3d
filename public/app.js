@@ -1,6 +1,6 @@
 import { Globe3D } from './globe.js';
 import { LiveBrowserAdsbClient, STATIC_AIRPORTS, probeBackendHealth, detectBackendConnection } from './flight-engine.js';
-import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon, matchesFlightQuery, matchAirportsQuery } from './aviation-meta.js';
+import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon, matchesFlightQuery, matchAirportsQuery, decodeFlightCompactRow } from './aviation-meta.js';
 import { t, getLang, setLang, applyDomTranslations, formatDurationI18n, formatAgeI18n } from './i18n.js';
 
 const DEG2RAD = Math.PI / 180;
@@ -310,12 +310,15 @@ function hydrateFlight(f) {
   const altFt = typeof f.altitudeFt === 'number' ? f.altitudeFt : 0;
   const spdKts = typeof f.speedKts === 'number' ? f.speedKts : 0;
   const vrFpm = typeof f.verticalRateFpm === 'number' ? f.verticalRateFpm : 0;
+  const hdg = typeof f.heading === 'number' ? f.heading : 0;
+  const lat = typeof f.lat === 'number' ? f.lat : 0;
   const reg = f.registration || (icao ? icao.toUpperCase() : '---');
   const c = resolveAircraftCountry(icao, reg, f.originCountry || '');
   const originCountry = f.originCountry || c.nameKo;
   const countryNameEn = f.countryNameEn || c.nameEn;
   const countryFlag = f.countryFlag || c.flag;
   const countryIso = f.countryIso || c.iso;
+  const hdgRad = hdg * DEG2RAD;
   return {
     ...f,
     icao24: icao || f.icao24,
@@ -335,8 +338,21 @@ function hydrateFlight(f) {
     countryNameEn,
     countryFlag,
     countryIso,
-    _resolvedCountry: c
+    _resolvedCountry: c,
+    _cosLat: Math.max(0.05, Math.cos(lat * DEG2RAD)),
+    _sinHdg: Math.sin(hdgRad),
+    _cosHdg: Math.cos(hdgRad)
   };
+}
+
+function extrapolateAltitudeFt(baseAltFt, vrFpm, navAltFt, dtSec) {
+  if (!vrFpm || dtSec <= 0) return baseAltFt;
+  const deltaFt = (vrFpm / 60) * dtSec;
+  if (typeof navAltFt === 'number' && navAltFt > 0) {
+    if (deltaFt > 0 && baseAltFt < navAltFt) return Math.min(navAltFt, baseAltFt + deltaFt);
+    if (deltaFt < 0 && baseAltFt > navAltFt) return Math.max(navAltFt, baseAltFt + deltaFt);
+  }
+  return Math.max(0, baseAltFt + deltaFt);
 }
 
 // Smooth 1x real-time dead-reckoning between live ADS-B packets
@@ -361,10 +377,13 @@ function extrapolateLiveFlight(flight, dtSec) {
   if (nextLon > 180) nextLon -= 360;
   if (nextLon < -180) nextLon += 360;
 
+  const nextAltFt = Math.round(extrapolateAltitudeFt(flight.altitudeFt || 0, flight.verticalRateFpm || 0, flight.navAltFt, Math.min(dtSec, 20)));
   return {
     ...flight,
     lat: lat2 * RAD2DEG,
-    lon: nextLon
+    lon: nextLon,
+    altitudeFt: nextAltFt,
+    altitudeM: Math.round(nextAltFt * 0.3048)
   };
 }
 
@@ -376,44 +395,64 @@ function updateFrameFlightInPlace(out, src, dtSec, nowMs) {
   let lat = src.lat;
   let lon = src.lon;
   let heading = src.heading || 0;
+  let altFt = src.altitudeFt || 0;
 
-  if (!src.onGround && src.speedMs && dtSec > 0 && dtSec <= 45) {
-    const distKm = (src.speedMs * dtSec) / 1000;
-    const angularDist = distKm / 6371.0088;
-    const bearing = heading * DEG2RAD;
-    const lat1 = lat * DEG2RAD;
-    const lon1 = lon * DEG2RAD;
-    const sinLat2 = Math.sin(lat1) * Math.cos(angularDist) +
-      Math.cos(lat1) * Math.sin(angularDist) * Math.cos(bearing);
-    const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
-    const lon2 = lon1 + Math.atan2(
-      Math.sin(bearing) * Math.sin(angularDist) * Math.cos(lat1),
-      Math.cos(angularDist) - Math.sin(lat1) * Math.sin(lat2)
-    );
-    lat = lat2 * RAD2DEG;
-    lon = lon2 * RAD2DEG;
-    if (lon > 180) lon -= 360;
-    if (lon < -180) lon += 360;
-  }
-
-  const b = state.blends.get(src.icao24);
-  if (b) {
-    const u = (nowMs - b.startMs) / b.durationMs;
-    if (u >= 1) {
-      state.blends.delete(src.icao24);
-    } else {
-      const rem = (1 - Math.max(0, u)) ** 3;
-      lat += b.offLat * rem;
-      lon += b.offLon * rem;
+  if (!src.onGround && dtSec > 0 && dtSec <= 45) {
+    if (src.speedMs) {
+      const distKm = (src.speedMs * dtSec) / 1000;
+      if (Math.abs(lat) <= 82 && src._cosLat) {
+        // Sub-meter exact local tangent step over 0-45s intervals with ZERO per-frame trig calls!
+        const degDist = distKm * 0.0089932; // 1 / 111.195 km/deg
+        lat = Math.max(-89.5, Math.min(89.5, lat + degDist * src._cosHdg));
+        lon += (degDist * src._sinHdg) / src._cosLat;
+      } else {
+        const angularDist = distKm / 6371.0088;
+        const bearing = heading * DEG2RAD;
+        const lat1 = lat * DEG2RAD;
+        const lon1 = lon * DEG2RAD;
+        const sinLat2 = Math.sin(lat1) * Math.cos(angularDist) +
+          Math.cos(lat1) * Math.sin(angularDist) * Math.cos(bearing);
+        const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+        const lon2 = lon1 + Math.atan2(
+          Math.sin(bearing) * Math.sin(angularDist) * Math.cos(lat1),
+          Math.cos(angularDist) - Math.sin(lat1) * Math.sin(lat2)
+        );
+        lat = lat2 * RAD2DEG;
+        lon = lon2 * RAD2DEG;
+      }
       if (lon > 180) lon -= 360;
       if (lon < -180) lon += 360;
-      heading = (((heading + b.offHdg * rem) % 360) + 360) % 360;
+    }
+
+    if (src.verticalRateFpm) {
+      altFt = extrapolateAltitudeFt(altFt, src.verticalRateFpm, src.navAltFt, Math.min(dtSec, 20));
+    }
+  }
+
+  if (state.blends.size > 0) {
+    const b = state.blends.get(src.icao24);
+    if (b) {
+      const u = (nowMs - b.startMs) / b.durationMs;
+      if (u >= 1) {
+        state.blends.delete(src.icao24);
+      } else {
+        const rem = (1 - Math.max(0, u)) ** 3;
+        lat += b.offLat * rem;
+        lon += b.offLon * rem;
+        if (lon > 180) lon -= 360;
+        if (lon < -180) lon += 360;
+        heading = (((heading + b.offHdg * rem) % 360) + 360) % 360;
+        if (b.offAlt) {
+          altFt = Math.max(0, altFt + b.offAlt * rem);
+        }
+      }
     }
   }
 
   out.lat = lat;
   out.lon = lon;
   out.heading = heading;
+  out.altitudeFt = Math.round(altFt);
   return out;
 }
 
@@ -431,12 +470,15 @@ function captureSmoothBlends(incomingFlights, nowMs = performance.now()) {
     const dLat = f.lat - prev.lat;
     const dLon = ((((f.lon - prev.lon) % 360) + 540) % 360) - 180;
     const dHdg = shortestAngleDelta(prev.heading || 0, f.heading || 0);
+    const dAlt = (f.altitudeFt || 0) - (prev.altitudeFt ?? (f.altitudeFt || 0));
+    const hasAltShift = Math.abs(dAlt) > 15 && Math.abs(dAlt) < 4500;
     if (Math.abs(dLat) < 2.5 && Math.abs(dLon) < 2.5 &&
-        (Math.abs(dLat) > 0.0004 || Math.abs(dLon) > 0.0004 || Math.abs(dHdg) > 1.2)) {
+        (Math.abs(dLat) > 0.0004 || Math.abs(dLon) > 0.0004 || Math.abs(dHdg) > 1.2 || hasAltShift)) {
       state.blends.set(f.icao24, {
         offLat: -dLat,
         offLon: -dLon,
         offHdg: -dHdg,
+        offAlt: hasAltShift ? -dAlt : 0,
         startMs: nowMs,
         durationMs: 1200
       });
@@ -461,7 +503,8 @@ function applySmoothBlend(flight, nowMs) {
     ...flight,
     lat: flight.lat + b.offLat * rem,
     lon,
-    heading
+    heading,
+    altitudeFt: b.offAlt ? Math.max(0, Math.round((flight.altitudeFt || 0) + b.offAlt * rem)) : flight.altitudeFt
   };
 }
 
@@ -1532,17 +1575,19 @@ function pruneClientCaches(activeFlights) {
   }
 }
 
-function saveClientSnapshot(payload) {
-  if (!payload || !payload.ok || !Array.isArray(payload.flights) || payload.flights.length === 0) return;
+function saveClientSnapshot(payload, hydratedFlights = null) {
+  const sourceFlights = Array.isArray(hydratedFlights) ? hydratedFlights : payload?.flights;
+  if (!payload || !payload.ok || !Array.isArray(sourceFlights) || sourceFlights.length === 0) return;
   const now = Date.now();
   if (now - lastClientSnapshotSaveMs < 15_000) return;
   lastClientSnapshotSaveMs = now;
   try {
-    const liveOnly = payload.flights.filter((f) => f && !f.estimated);
-    const pool = liveOnly.length >= 200 ? liveOnly : payload.flights;
+    const liveOnly = sourceFlights.filter((f) => f && !f.estimated);
+    const pool = liveOnly.length >= 200 ? liveOnly : sourceFlights;
     const subset = pool.slice(0, 1500).map((f) => {
       const compact = {};
       for (const [k, v] of Object.entries(f)) {
+        if (k[0] === '_') continue;
         if (v !== null && v !== undefined && v !== false) compact[k] = v;
       }
       return compact;
@@ -1588,7 +1633,16 @@ function handleLivePayload(payload) {
 
   if (payload.ok) {
     const nowMs = performance.now();
-    const incoming = (payload.flights || []).map(hydrateFlight);
+    let incoming;
+    if (payload.format === 'compact-v1' && Array.isArray(payload.rows)) {
+      incoming = [];
+      for (let i = 0; i < payload.rows.length; i++) {
+        const decoded = decodeFlightCompactRow(payload.rows[i]);
+        if (decoded) incoming.push(hydrateFlight(decoded));
+      }
+    } else {
+      incoming = (payload.flights || []).map(hydrateFlight);
+    }
     captureSmoothBlends(incoming, nowMs);
     state.activeSource = payload.activeSource || state.provider;
     state.lastScanProgress = payload.scanProgress || null;
@@ -1596,10 +1650,10 @@ function handleLivePayload(payload) {
     state.lastSyncMs = nowMs;
     state.lastUpdatedAt = payload.updatedAt || Date.now();
     recordTrackPoints(state.rawFlights);
-    if (++payloadTickCount % 20 === 0 || state.renderedPos.size > 8000) {
+    if (++payloadTickCount % 20 === 0 || state.renderedPos.size > 14000) {
       pruneClientCaches(incoming);
     }
-    saveClientSnapshot(payload);
+    saveClientSnapshot(payload, incoming);
 
     statusDotEl.className = 'status-dot';
     sourceLabelEl.textContent = formatSourceTitle(state.activeSource, payload.scanProgress);
@@ -1716,7 +1770,8 @@ async function fetchBackendOnce({ focus = false, isBootstrap = false } = {}) {
   const normLon = ((((globe.targetLon + 180) % 360) + 360) % 360) - 180;
   const qs = new URLSearchParams({
     provider: state.provider,
-    estimated: state.showEstimated ? '1' : '0'
+    estimated: state.showEstimated ? '1' : '0',
+    format: 'compact'
   });
   if (state.provider === 'adsbfi') {
     qs.set('lat', String(Math.round(globe.targetLat)));
@@ -2434,26 +2489,36 @@ function animate(now) {
   const srcList = state.flights;
   const outList = state.frameList;
   outList.length = 0;
+  const baseSyncMs = state.lastSyncMs;
+  const selectedIcao = state.selectedIcao;
   for (let i = 0; i < srcList.length; i++) {
     const f = srcList[i];
     if (!f || !f.icao24) continue;
-    let scratch = state.frameScratch.get(f.icao24);
+    let scratch = f._scratch;
     if (!scratch) {
-      scratch = { _srcRef: null };
-      state.frameScratch.set(f.icao24, scratch);
+      scratch = state.frameScratch.get(f.icao24);
+      if (!scratch) {
+        scratch = { _srcRef: null };
+        state.frameScratch.set(f.icao24, scratch);
+      }
+      f._scratch = scratch;
     }
-    const dtSec = (now - (f._syncMs ?? state.lastSyncMs)) / 1000;
+    const dtSec = (now - (f._syncMs ?? baseSyncMs)) / 1000;
     updateFrameFlightInPlace(scratch, f, dtSec, now);
-    let rPos = state.renderedPos.get(f.icao24);
+    let rPos = f._rPos;
     if (!rPos) {
-      rPos = { lat: scratch.lat, lon: scratch.lon, heading: scratch.heading };
-      state.renderedPos.set(f.icao24, rPos);
-    } else {
-      rPos.lat = scratch.lat;
-      rPos.lon = scratch.lon;
-      rPos.heading = scratch.heading;
+      rPos = state.renderedPos.get(f.icao24);
+      if (!rPos) {
+        rPos = { lat: scratch.lat, lon: scratch.lon, heading: scratch.heading, altitudeFt: scratch.altitudeFt };
+        state.renderedPos.set(f.icao24, rPos);
+      }
+      f._rPos = rPos;
     }
-    outList.push(f.icao24 === state.selectedIcao ? applyEnrichmentToFlight(scratch) : scratch);
+    rPos.lat = scratch.lat;
+    rPos.lon = scratch.lon;
+    rPos.heading = scratch.heading;
+    rPos.altitudeFt = scratch.altitudeFt;
+    outList.push(f.icao24 === selectedIcao ? applyEnrichmentToFlight(scratch) : scratch);
   }
   globe.setFlights(outList);
   globe.render(now);

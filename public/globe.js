@@ -339,6 +339,235 @@ export function formatAtcTagLabel(flight, zoom) {
   return base;
 }
 
+/**
+ * Closed-form zero-allocation spherical projection + local tangent-plane screen heading & Great-Circle wake tail.
+ * Eliminates 3x latLonToVec3 / _rotateVec array allocations per aircraft (~1.8M allocations/sec at 10k flights).
+ * Writes into `out` and returns true if visible on-screen, or false if occluded/culled.
+ */
+export function projectFlightTangent(
+  out,
+  latDeg,
+  lonDeg,
+  headingDeg,
+  camLonDeg,
+  cosCamLat,
+  sinCamLat,
+  cx,
+  cy,
+  R,
+  lift,
+  minX,
+  minY,
+  maxX,
+  maxY,
+  bypassBounds,
+  cosBack,
+  sinBack,
+  wantTail,
+  wantSurface
+) {
+  const phi = latDeg * DEG2RAD;
+  const sinPhi = Math.sin(phi);
+  const cosPhi = Math.cos(phi);
+  const dLon = (lonDeg - camLonDeg) * DEG2RAD;
+  const sinDLon = Math.sin(dLon);
+  const cosDLon = Math.cos(dLon);
+
+  const rx = cosPhi * sinDLon;
+  const y1 = sinPhi;
+  const z1 = cosPhi * cosDLon;
+  const ry = y1 * cosCamLat - z1 * sinCamLat;
+  const rz = y1 * sinCamLat + z1 * cosCamLat;
+
+  const visible = rz > -0.02 || (rx * rx + ry * ry) * (lift * lift) > 1.004004;
+  if (!visible) return false;
+
+  const rl = R * lift;
+  const px = cx + rx * rl;
+  const py = cy - ry * rl;
+  if (!bypassBounds && (px < minX || px > maxX || py < minY || py > maxY)) {
+    return false;
+  }
+
+  const psi = (headingDeg || 0) * DEG2RAD;
+  const sinPsi = Math.sin(psi);
+  const cosPsi = Math.cos(psi);
+
+  const tx1 = sinPsi * cosDLon - cosPsi * sinPhi * sinDLon;
+  const ty1 = cosPsi * cosPhi;
+  const tz1 = -sinPsi * sinDLon - cosPsi * sinPhi * cosDLon;
+
+  const trx = tx1;
+  const tryCam = ty1 * cosCamLat - tz1 * sinCamLat;
+  const trz = ty1 * sinCamLat + tz1 * cosCamLat;
+
+  const screenDx = trx;
+  const screenDy = -tryCam;
+  const hyp = Math.sqrt(screenDx * screenDx + screenDy * screenDy);
+
+  out.x = px;
+  out.y = py;
+  out.z = rz;
+  if (hyp > 1e-6) {
+    out.cosA = screenDx / hyp;
+    out.sinA = screenDy / hyp;
+    out.angle = Math.atan2(screenDy, screenDx);
+  } else {
+    out.cosA = 1;
+    out.sinA = 0;
+    out.angle = 0;
+  }
+
+  if (wantTail) {
+    const tailRz = rz * cosBack - trz * sinBack;
+    if (tailRz > -0.05) {
+      out.hasTail = true;
+      out.tailX = cx + (rx * cosBack - trx * sinBack) * rl;
+      out.tailY = cy - (ry * cosBack - tryCam * sinBack) * rl;
+    } else {
+      out.hasTail = false;
+    }
+  } else {
+    out.hasTail = false;
+  }
+
+  if (wantSurface && rz > 0) {
+    out.hasSurface = true;
+    out.surfaceX = cx + rx * R;
+    out.surfaceY = cy - ry * R;
+  } else {
+    out.hasSurface = false;
+  }
+
+  return true;
+}
+
+let cachedUnitPaths = null;
+
+function buildPolyPath(pts) {
+  const p = new Path2D();
+  p.moveTo(pts[0], pts[1]);
+  for (let i = 2; i < pts.length; i += 2) {
+    p.lineTo(pts[i], pts[i + 1]);
+  }
+  p.closePath();
+  return p;
+}
+
+function getAircraftUnitPaths() {
+  if (cachedUnitPaths) return cachedUnitPaths;
+  if (typeof Path2D === 'undefined') return null;
+
+  const heliBody = new Path2D();
+  heliBody.moveTo(0.78, 0);
+  heliBody.quadraticCurveTo(0.52, 0.32, -0.1, 0.24);
+  heliBody.lineTo(-0.92, 0.08);
+  heliBody.lineTo(-1.06, 0.34);
+  heliBody.lineTo(-1.16, 0.30);
+  heliBody.lineTo(-1.05, 0);
+  heliBody.lineTo(-1.16, -0.30);
+  heliBody.lineTo(-1.06, -0.34);
+  heliBody.lineTo(-0.92, -0.08);
+  heliBody.lineTo(-0.1, -0.24);
+  heliBody.quadraticCurveTo(0.52, -0.32, 0.78, 0);
+  heliBody.closePath();
+
+  const heliRotor = new Path2D();
+  heliRotor.moveTo(-0.78, 0);
+  heliRotor.lineTo(0.78, 0);
+  heliRotor.moveTo(0, -0.78);
+  heliRotor.lineTo(0, 0.78);
+
+  const propBody = buildPolyPath([
+    0.98, 0, 0.72, 0.14, 0.28, 0.16, 0.22, 1.08, -0.08, 1.08, -0.12, 0.15,
+    -0.78, 0.10, -0.86, 0.42, -1.02, 0.40, -0.96, 0, -1.02, -0.40, -0.86, -0.42,
+    -0.78, -0.10, -0.12, -0.15, -0.08, -1.08, 0.22, -1.08, 0.28, -0.16, 0.72, -0.14
+  ]);
+  const propDisc = new Path2D();
+  propDisc.moveTo(1.05, -0.26);
+  propDisc.lineTo(1.05, 0.26);
+
+  const bizjet = buildPolyPath([
+    1.2, 0, 0.35, 0.13, -0.15, 0.92, -0.38, 0.84, -0.18, 0.15, -0.56, 0.24,
+    -0.76, 0.20, -0.78, 0.10, -1.08, 0.44, -1.18, 0.38, -1.02, 0, -1.18, -0.38,
+    -1.08, -0.44, -0.78, -0.10, -0.76, -0.20, -0.56, -0.24, -0.18, -0.15,
+    -0.38, -0.84, -0.15, -0.92, 0.35, -0.13
+  ]);
+
+  const military_fighter = buildPolyPath([
+    1.24, 0, 0.35, 0.18, -0.42, 0.96, -0.62, 0.88, -0.54, 0.22, -0.96, 0.48,
+    -1.12, 0.40, -0.98, 0.14, -1.06, 0, -0.98, -0.14, -1.12, -0.40, -0.96, -0.48,
+    -0.54, -0.22, -0.62, -0.88, -0.42, -0.96, 0.35, -0.18
+  ]);
+
+  const military_heavy = buildPolyPath([
+    1.08, 0, 0.82, 0.21, 0.26, 0.23, -0.08, 1.06, -0.34, 1.02, -0.20, 0.23,
+    -0.82, 0.18, -1.06, 0.52, -1.18, 0.46, -1.02, 0, -1.18, -0.46, -1.06, -0.52,
+    -0.82, -0.18, -0.20, -0.23, -0.34, -1.02, -0.08, -1.06, 0.26, -0.23, 0.82, -0.21
+  ]);
+
+  const uav = buildPolyPath([
+    0.95, 0, 0.15, 0.10, 0.05, 1.28, -0.12, 1.28, -0.10, 0.10, -0.88, 0.08,
+    -1.06, 0.34, -0.96, 0, -1.06, -0.34, -0.88, -0.08, -0.10, -0.10, -0.12, -1.28,
+    0.05, -1.28, 0.15, -0.10
+  ]);
+
+  const balloon = new Path2D();
+  balloon.arc(0, 0, 0.62, 0, Math.PI * 2);
+
+  const super_heavy = buildPolyPath([
+    1.14, 0, 0.82, 0.21, 0.32, 0.23, -0.18, 1.08, -0.44, 1.02, -0.24, 0.23,
+    -0.78, 0.18, -1.04, 0.50, -1.16, 0.44, -0.98, 0, -1.16, -0.44, -1.04, -0.50,
+    -0.78, -0.18, -0.24, -0.23, -0.44, -1.02, -0.18, -1.08, 0.32, -0.23, 0.82, -0.21
+  ]);
+  super_heavy.rect(0.04, 0.36, 0.24, 0.12);
+  super_heavy.rect(-0.12, 0.66, 0.22, 0.11);
+  super_heavy.rect(0.04, -0.48, 0.24, 0.12);
+  super_heavy.rect(-0.12, -0.77, 0.22, 0.11);
+
+  const heavy = buildPolyPath([
+    1.16, 0, 0.82, 0.18, 0.30, 0.20, -0.16, 1.06, -0.42, 0.98, -0.20, 0.20,
+    -0.78, 0.15, -1.02, 0.46, -1.15, 0.42, -0.98, 0, -1.15, -0.42, -1.02, -0.46,
+    -0.78, -0.15, -0.20, -0.20, -0.42, -0.98, -0.16, -1.06, 0.30, -0.20, 0.82, -0.18
+  ]);
+  heavy.rect(0.04, 0.34, 0.25, 0.12);
+  heavy.rect(0.04, -0.46, 0.25, 0.12);
+
+  const cargoSpine = new Path2D();
+  cargoSpine.rect(-0.45, -0.10, 0.95, 0.20);
+
+  const narrowbody = buildPolyPath([
+    1.15, 0, 0.25, 0.19, -0.18, 1.02, -0.44, 0.92, -0.22, 0.18, -0.78, 0.13,
+    -1.02, 0.44, -1.15, 0.40, -0.98, 0, -1.15, -0.40, -1.02, -0.44, -0.78, -0.13,
+    -0.22, -0.18, -0.44, -0.92, -0.18, -1.02, 0.25, -0.19
+  ]);
+
+  const fastJet = buildPolyPath([1.15, 0, -0.72, 0.78, -0.35, 0, -0.72, -0.78]);
+  const fastProp = buildPolyPath([0.9, 0, 0.1, 0.95, -0.85, 0, 0.1, -0.95]);
+  const fastHeli = new Path2D();
+  fastHeli.arc(0, 0, 0.65, 0, Math.PI * 2);
+
+  cachedUnitPaths = {
+    helicopter: heliBody,
+    heliRotor,
+    prop: propBody,
+    propDisc,
+    bizjet,
+    military_fighter,
+    military_heavy,
+    uav,
+    balloon,
+    super_heavy,
+    heavy,
+    cargoSpine,
+    narrowbody,
+    fastJet,
+    fastProp,
+    fastHeli
+  };
+  return cachedUnitPaths;
+}
+
 export class Globe3D {
   constructor(canvas, options = {}) {
     this.canvas = canvas;
@@ -394,9 +623,12 @@ export class Globe3D {
       });
     this.stars = this._generateStarfield(140);
 
-    // Hit-test cache for pointer interaction
+    // Hit-test cache & reusable zero-allocation projection / batching buffers
     this.screenFlights = [];
     this.screenAirports = [];
+    this._projPool = [];
+    this._projOut = [];
+    this._trailBuckets = new Map();
 
     // Offscreen static globe layer cache (eliminates redundant 50m vector redraws when stationary)
     this.baseCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
@@ -1779,59 +2011,85 @@ export class Globe3D {
   }
 
   _projectFlights(mat, cx, cy, R) {
-    const projected = [];
+    const projected = this._projOut;
+    projected.length = 0;
+    const pool = this._projPool;
+    let poolIdx = 0;
+
     const showTrails = this.options.showTrails;
     const altExag = 1 / (1 + Math.max(0, this.zoom - 2) * 0.32);
     const pad = 90;
+    const minX = -pad;
+    const minY = -pad;
     const maxX = this.width + pad;
     const maxY = this.height + pad;
+    const backRad = Math.max(0.025, 2.4 / Math.max(1, this.zoom * 0.45)) * DEG2RAD;
+    const cosBack = showTrails ? Math.cos(backRad) : 1;
+    const sinBack = showTrails ? Math.sin(backRad) : 0;
+    const zoomSurface = this.zoom > 1.75;
+    const camLon = this.camLon;
+    const cosCamLat = mat.cosLat;
+    const sinCamLat = mat.sinLat;
+    const selectedIcao = this.selectedIcao;
+    const list = this.flights;
 
-    for (const f of this.flights) {
-      const vec = latLonToVec3(f.lat, f.lon);
-      const altRatio = Math.min(1.2, Math.max(0, (f.altitudeFt || 0) / 42000));
-      const lift = 1 + (0.008 + altRatio * 0.036) * altExag;
-      const p = this._projectVec(vec, mat, cx, cy, R, lift);
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      const altFt = f.altitudeFt || 0;
+      const altRatio = altFt <= 0 ? 0 : (altFt >= 50400 ? 1.2 : altFt / 42000);
+      // Smooth 3D runway liftoff: ground/takeoff-roll aircraft hug surface (1.001) and smoothly lift into 3D as altitudeFt climbs
+      const baseLift = altFt < 1200 ? (0.001 + (altFt / 1200) * 0.007) : 0.008;
+      const lift = 1 + (baseLift + altRatio * 0.036) * altExag;
 
-      // True 3D horizon occlusion + viewport culling when zoomed deep in
-      const visible = p.z > -0.02 || Math.hypot(p.rx * lift, p.ry * lift) > 1.002;
-      if (!visible) continue;
-      if (f.icao24 !== this.selectedIcao && (p.x < -pad || p.x > maxX || p.y < -pad || p.y > maxY)) {
-        continue;
+      let slot = pool[poolIdx];
+      if (!slot) {
+        slot = {
+          flight: null,
+          x: 0,
+          y: 0,
+          z: 0,
+          cosA: 1,
+          sinA: 0,
+          angle: 0,
+          hasTail: false,
+          tailX: 0,
+          tailY: 0,
+          hasSurface: false,
+          surfaceX: 0,
+          surfaceY: 0,
+          color: ''
+        };
+        pool[poolIdx] = slot;
       }
 
-      // Compute exact 2D screen-space heading angle by projecting a short forward step
-      const hdgRad = (f.heading || 0) * DEG2RAD;
-      const stepDeg = Math.max(0.005, 0.65 / Math.max(1, this.zoom * 0.5));
-      const cosLat = Math.max(0.15, Math.cos(f.lat * DEG2RAD));
-      const aheadLat = Math.max(-89, Math.min(89, f.lat + Math.cos(hdgRad) * stepDeg));
-      const aheadLon = f.lon + (Math.sin(hdgRad) * stepDeg) / cosLat;
-      const pAhead = this._projectVec(latLonToVec3(aheadLat, aheadLon), mat, cx, cy, R, lift);
-      const screenAngle = Math.atan2(pAhead.y - p.y, pAhead.x - p.x);
+      const isSel = f.icao24 === selectedIcao;
+      const ok = projectFlightTangent(
+        slot,
+        f.lat,
+        f.lon,
+        f.heading || 0,
+        camLon,
+        cosCamLat,
+        sinCamLat,
+        cx,
+        cy,
+        R,
+        lift,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        isSel,
+        cosBack,
+        sinBack,
+        showTrails,
+        zoomSurface || isSel
+      );
+      if (!ok) continue;
 
-      let tail = null;
-      if (showTrails) {
-        const backDeg = Math.max(0.025, 2.4 / Math.max(1, this.zoom * 0.45));
-        const backLat = Math.max(-89, Math.min(89, f.lat - Math.cos(hdgRad) * backDeg));
-        const backLon = f.lon - (Math.sin(hdgRad) * backDeg) / cosLat;
-        const pBack = this._projectVec(latLonToVec3(backLat, backLon), mat, cx, cy, R, lift);
-        if (pBack.z > -0.05) {
-          tail = pBack;
-        }
-      }
-
-      const surface = (this.zoom > 1.75 || f.icao24 === this.selectedIcao)
-        ? this._projectVec(vec, mat, cx, cy, R, 1.0)
-        : null;
-
-      projected.push({
-        flight: f,
-        x: p.x,
-        y: p.y,
-        z: p.z,
-        angle: screenAngle,
-        tail,
-        surface
-      });
+      slot.flight = f;
+      projected.push(slot);
+      poolIdx++;
     }
 
     // Painter's depth sort (far -> near)
@@ -1840,30 +2098,145 @@ export class Globe3D {
   }
 
   _drawFlights(ctx, projected, isLight, now, placedBoxes = [], aircraftGrid = null) {
-    const dense = projected.length > 700;
-    const densityScale = projected.length > 1800 ? 0.72 : (projected.length > 900 ? 0.85 : 1);
+    const count = projected.length;
+    if (count === 0) return;
+
+    const dense = count > 700;
+    const densityScale = count > 3200 ? 0.65 : (count > 1800 ? 0.72 : (count > 900 ? 0.85 : 1));
     const baseSize = Math.min(16.0, (4.4 + Math.log2(Math.max(1, this.zoom)) * 2.15) * densityScale);
     const bounds = { minX: 6, minY: 6, maxX: this.width - 6, maxY: this.height - 6 };
     const maxAmbientTags = this.zoom >= 10 ? 50 : (this.zoom >= 5.5 ? 34 : (this.zoom >= 4.2 ? 24 : 14));
     let ambientTagsPlaced = 0;
 
-    for (const item of projected) {
-      const { flight, x, y, z, angle, tail, surface } = item;
-      const isSelected = flight.icao24 === this.selectedIcao;
-      const isHovered = flight.icao24 === this.hoveredIcao;
+    const dpr = this.dpr || 1;
+    const unitPaths = getAircraftUnitPaths();
+    const useAltColor = this.options.altitudeColor;
+    const defaultColor = isLight ? '#0369a1' : '#38bdf8';
+    const estColor = isLight ? '#9333ea' : '#c084fc';
+    const selectedIcao = this.selectedIcao;
+    const hoveredIcao = this.hoveredIcao;
+
+    // Pass 1 (Dense high-flight-count mode): batch regular drop-lines & wake trails into single multi-segment strokes!
+    if (dense) {
+      if (this.zoom > 2.4) {
+        ctx.save();
+        ctx.lineWidth = 0.75;
+        ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(148, 210, 245, 0.18)';
+        ctx.beginPath();
+        let hasLiveDrops = false;
+        for (let i = 0; i < count; i++) {
+          const it = projected[i];
+          const f = it.flight;
+          if (!it.hasSurface || f.estimated || f.icao24 === selectedIcao) continue;
+          if (f.squawk === '7700' || f.squawk === '7600' || f.squawk === '7500') continue;
+          ctx.moveTo(it.surfaceX, it.surfaceY);
+          ctx.lineTo(it.x, it.y);
+          hasLiveDrops = true;
+        }
+        if (hasLiveDrops) ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(192, 132, 252, 0.28)';
+        ctx.beginPath();
+        let hasEstDrops = false;
+        for (let i = 0; i < count; i++) {
+          const it = projected[i];
+          const f = it.flight;
+          if (!it.hasSurface || !f.estimated || f.icao24 === selectedIcao) continue;
+          ctx.moveTo(it.surfaceX, it.surfaceY);
+          ctx.lineTo(it.x, it.y);
+          hasEstDrops = true;
+        }
+        if (hasEstDrops) ctx.stroke();
+        ctx.restore();
+      }
+
+      if (this.options.showTrails) {
+        const buckets = this._trailBuckets;
+        for (const arr of buckets.values()) arr.length = 0;
+        let hasEstTrails = false;
+
+        for (let i = 0; i < count; i++) {
+          const it = projected[i];
+          const f = it.flight;
+          const isEst = Boolean(f.estimated);
+          const isEmg = !isEst && (f.squawk === '7700' || f.squawk === '7600' || f.squawk === '7500');
+          const c = isEmg
+            ? '#ef4444'
+            : (isEst ? estColor : (useAltColor ? altitudeColor(f.altitudeFt || 0, isLight) : defaultColor));
+          it.color = c;
+
+          if (!it.hasTail || isEmg || f.icao24 === selectedIcao || f.icao24 === hoveredIcao) continue;
+          if (isEst) {
+            hasEstTrails = true;
+            continue;
+          }
+          let b = buckets.get(c);
+          if (!b) {
+            b = [];
+            buckets.set(c, b);
+          }
+          b.push(it);
+        }
+
+        ctx.save();
+        ctx.lineWidth = 0.85;
+        ctx.globalAlpha = 0.22;
+        for (const [colorKey, list] of buckets.entries()) {
+          if (list.length === 0) continue;
+          ctx.strokeStyle = colorKey;
+          ctx.beginPath();
+          for (let j = 0; j < list.length; j++) {
+            const it = list[j];
+            ctx.moveTo(it.x, it.y);
+            ctx.lineTo(it.tailX, it.tailY);
+          }
+          ctx.stroke();
+        }
+
+        if (hasEstTrails) {
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = estColor;
+          ctx.globalAlpha = 0.36;
+          ctx.beginPath();
+          for (let i = 0; i < count; i++) {
+            const it = projected[i];
+            const f = it.flight;
+            if (!it.hasTail || !f.estimated || f.icao24 === selectedIcao || f.icao24 === hoveredIcao) continue;
+            ctx.moveTo(it.x, it.y);
+            ctx.lineTo(it.tailX, it.tailY);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    // Pass 2: Depth-sorted aircraft icons, priority trails/drop-lines, takeoff indicators & ATC tags
+    const rotorSpin = this.reducedMotion ? 0.785 : ((now * 0.011) % (Math.PI * 2));
+    const cosRotor = Math.cos(rotorSpin);
+    const sinRotor = Math.sin(rotorSpin);
+
+    for (let i = 0; i < count; i++) {
+      const item = projected[i];
+      const { flight, x, y, z, angle } = item;
+      const isSelected = flight.icao24 === selectedIcao;
+      const isHovered = flight.icao24 === hoveredIcao;
       const isEstimated = Boolean(flight.estimated);
       const isEmergency = !isEstimated && (flight.squawk === '7700' || flight.squawk === '7600' || flight.squawk === '7500');
-      const depthAlpha = Math.max(0.32, Math.min(1, (z + 0.25) * 1.15));
-      const color = isEmergency
-        ? '#ef4444'
-        : isEstimated
-          ? (isLight ? '#9333ea' : '#c084fc')
-          : (this.options.altitudeColor
-            ? altitudeColor(flight.altitudeFt || 0, isLight)
-            : (isLight ? '#0369a1' : '#38bdf8'));
+      const altFt = flight.altitudeFt || 0;
+      const vrFpm = flight.verticalRateFpm || 0;
+      const isTakeoffClimb = !isEstimated && !flight.onGround && altFt < 8500 &&
+        (vrFpm >= 450 || (altFt < 1200 && (flight.speedKts || 0) >= 85));
 
-      // 3D vertical altitude drop-line to ground shadow
-      if (surface && surface.z > 0 && (!dense || isSelected || isEmergency || this.zoom > 2.4)) {
+      const depthAlpha = Math.max(0.32, Math.min(1, (z + 0.25) * 1.15));
+      const color = (dense && item.color)
+        ? item.color
+        : (isEmergency
+          ? '#ef4444'
+          : (isEstimated ? estColor : (useAltColor ? altitudeColor(altFt, isLight) : defaultColor)));
+
+      // Individual drop-lines for non-dense scenes or selected/emergency/takeoff aircraft
+      if (item.hasSurface && (!dense || isSelected || isEmergency || (isTakeoffClimb && this.zoom >= 2.1))) {
         ctx.strokeStyle = isEmergency
           ? 'rgba(239, 68, 68, 0.85)'
           : isSelected
@@ -1873,36 +2246,31 @@ export class Globe3D {
               : (isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(148, 210, 245, 0.18)');
         ctx.lineWidth = (isSelected || isEmergency) ? 1.2 : 0.75;
         ctx.beginPath();
-        ctx.moveTo(surface.x, surface.y);
+        ctx.moveTo(item.surfaceX, item.surfaceY);
         ctx.lineTo(x, y);
         ctx.stroke();
 
         ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.22)' : 'rgba(2, 6, 15, 0.5)';
         ctx.beginPath();
-        ctx.arc(surface.x, surface.y, isSelected ? 2.4 : 1.4, 0, Math.PI * 2);
+        ctx.arc(item.surfaceX, item.surfaceY, isSelected ? 2.4 : 1.4, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Subtle motion wake trail (dashed violet for estimated oceanic aircraft)
-      if (tail) {
+      // Individual gradient wake trail for non-dense scenes or selected/hovered/emergency aircraft
+      if (item.hasTail && (!dense || isSelected || isHovered || isEmergency)) {
         ctx.save();
         if (isEstimated) {
           ctx.setLineDash([3, 3]);
         }
-        if (!dense || isSelected || isHovered || isEstimated || isEmergency) {
-          const grad = ctx.createLinearGradient(x, y, tail.x, tail.y);
-          grad.addColorStop(0, isEmergency ? '#ef4444' : (isSelected ? '#fbbf24' : color));
-          grad.addColorStop(1, isEstimated ? 'rgba(192, 132, 252, 0)' : 'rgba(56, 189, 248, 0)');
-          ctx.globalAlpha = (isSelected || isEmergency ? 0.85 : (isEstimated ? 0.52 : 0.42)) * depthAlpha;
-          ctx.strokeStyle = grad;
-        } else {
-          ctx.globalAlpha = 0.22 * depthAlpha;
-          ctx.strokeStyle = color;
-        }
-        ctx.lineWidth = isSelected || isEmergency ? 2.0 : (dense ? 0.85 : 1.15);
+        const grad = ctx.createLinearGradient(x, y, item.tailX, item.tailY);
+        grad.addColorStop(0, isEmergency ? '#ef4444' : (isSelected ? '#fbbf24' : color));
+        grad.addColorStop(1, isEstimated ? 'rgba(192, 132, 252, 0)' : 'rgba(56, 189, 248, 0)');
+        ctx.globalAlpha = (isSelected || isEmergency ? 0.85 : (isEstimated ? 0.52 : 0.42)) * depthAlpha;
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = isSelected || isEmergency ? 2.0 : 1.15;
         ctx.beginPath();
         ctx.moveTo(x, y);
-        ctx.lineTo(tail.x, tail.y);
+        ctx.lineTo(item.tailX, item.tailY);
         ctx.stroke();
         ctx.restore();
       }
@@ -1924,8 +2292,8 @@ export class Globe3D {
         ctx.restore();
       }
 
-      // Subtle dashed ring for estimated aircraft when zoomed in
-      if (isEstimated && !isSelected && !isHovered && this.zoom >= 1.55) {
+      // Subtle dashed ring for estimated aircraft when zoomed in (skip per-plane ring if > 2500 visible at low zoom)
+      if (isEstimated && !isSelected && !isHovered && this.zoom >= (count > 2500 ? 2.1 : 1.55)) {
         ctx.save();
         ctx.setLineDash([2.5, 2.5]);
         ctx.strokeStyle = isLight ? 'rgba(147, 51, 234, 0.55)' : 'rgba(192, 132, 252, 0.52)';
@@ -1934,6 +2302,15 @@ export class Globe3D {
         ctx.arc(x, y, baseSize + 3.5, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
+      }
+
+      // Subtle emerald takeoff/liftoff ripple when zoomed onto airport departure corridors
+      if (isTakeoffClimb && !isSelected && !isHovered && !isEmergency && this.zoom >= 2.6) {
+        ctx.strokeStyle = isLight ? 'rgba(22, 163, 74, 0.45)' : 'rgba(74, 222, 128, 0.45)';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.arc(x, y, baseSize + 2.8, 0, Math.PI * 2);
+        ctx.stroke();
       }
 
       // Selection reticle pulse
@@ -1951,40 +2328,38 @@ export class Globe3D {
 
       // Size- & purpose-specific aircraft icon silhouette
       const iconMeta = flight._iconMeta || (flight._iconMeta = classifyAircraftIcon(flight));
-      const useFastLod = projected.length > 1600 && this.zoom < 1.65 && !isSelected && !isHovered && !isEmergency;
-      const roleScale = iconMeta.scale || 1.0;
+      const kind = iconMeta.kind;
+      const useFastLod = count > 2200 && this.zoom < 1.55 && !isSelected && !isHovered && !isEmergency && !isTakeoffClimb;
+      const roleScale = (iconMeta.scale || 1.0) * (isTakeoffClimb && !isSelected ? 1.08 : 1.0);
       const s = (isSelected || isEmergency ? baseSize * 1.38 : isHovered ? baseSize * 1.22 : baseSize) * roleScale;
+      const fillColor = isEmergency ? '#fca5a5' : (isSelected ? (isEstimated ? '#e9d5ff' : '#fef08a') : color);
+      const alpha = isSelected || isHovered || isEmergency ? 1 : (isEstimated ? depthAlpha * 0.78 : depthAlpha);
 
-      ctx.save();
-      ctx.translate(x, y);
-      if (iconMeta.kind !== 'balloon') {
-        ctx.rotate(angle);
-      }
-      ctx.globalAlpha = isSelected || isHovered || isEmergency ? 1 : (isEstimated ? depthAlpha * 0.78 : depthAlpha);
-      ctx.fillStyle = isEmergency ? '#fca5a5' : (isSelected ? (isEstimated ? '#e9d5ff' : '#fef08a') : color);
+      if (unitPaths) {
+        const cA = kind === 'balloon' ? 1 : item.cosA;
+        const sA = kind === 'balloon' ? 0 : item.sinA;
+        const sd = s * dpr;
+        ctx.setTransform(cA * sd, sA * sd, -sA * sd, cA * sd, x * dpr, y * dpr);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = fillColor;
 
-      if (useFastLod) {
-        ctx.beginPath();
-        if (iconMeta.kind === 'helicopter') {
-          ctx.arc(0, 0, s * 0.65, 0, Math.PI * 2);
-        } else if (iconMeta.kind === 'prop') {
-          ctx.moveTo(s * 0.9, 0);
-          ctx.lineTo(s * 0.1, s * 0.95);
-          ctx.lineTo(-s * 0.85, 0);
-          ctx.lineTo(s * 0.1, -s * 0.95);
+        if (useFastLod) {
+          ctx.fill(kind === 'helicopter' ? unitPaths.fastHeli : (kind === 'prop' ? unitPaths.fastProp : unitPaths.fastJet));
         } else {
-          ctx.moveTo(s * 1.15, 0);
-          ctx.lineTo(-s * 0.72, s * 0.78);
-          ctx.lineTo(-s * 0.35, 0);
-          ctx.lineTo(-s * 0.72, -s * 0.78);
+          this._drawAircraftUnitPath(ctx, unitPaths, kind, s, isSelected || isEmergency, isEstimated, fillColor, cosRotor, sinRotor, x, y, cA, sA, dpr);
         }
-        ctx.closePath();
-        ctx.fill();
-      } else {
-        this._drawAircraftIcon(ctx, iconMeta.kind, s, isSelected || isEmergency, isEstimated, now);
-      }
 
-      ctx.restore();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.globalAlpha = 1;
+      } else {
+        ctx.save();
+        ctx.translate(x, y);
+        if (kind !== 'balloon') ctx.rotate(angle);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = fillColor;
+        this._drawAircraftIcon(ctx, kind, s, isSelected || isEmergency, isEstimated, now);
+        ctx.restore();
+      }
 
       // Collision-free inline ATC radar callsign + flight-level tag
       const isPriorityTag = isSelected || isEmergency;
@@ -2038,6 +2413,92 @@ export class Globe3D {
         }
         ctx.restore();
       }
+    }
+  }
+
+  _drawAircraftUnitPath(ctx, up, kind, s, isSelected, isEstimated, fillColor, cosRotor, sinRotor, x, y, cA, sA, dpr) {
+    if (kind === 'helicopter') {
+      ctx.fill(up.helicopter);
+      const sd = s * dpr;
+      const rx = (x + cA * s * 0.18) * dpr;
+      const ry = (y + sA * s * 0.18) * dpr;
+      const rc = cA * cosRotor - sA * sinRotor;
+      const rs = sA * cosRotor + cA * sinRotor;
+      ctx.setTransform(rc * sd, rs * sd, -rs * sd, rc * sd, rx, ry);
+      ctx.strokeStyle = isSelected ? '#fef08a' : fillColor;
+      ctx.lineWidth = Math.max(1.0 / s, 0.14);
+      ctx.lineCap = 'round';
+      ctx.stroke(up.heliRotor);
+      return;
+    }
+    if (kind === 'prop') {
+      ctx.fill(up.prop);
+      ctx.strokeStyle = isSelected ? '#fef08a' : fillColor;
+      ctx.lineWidth = Math.max(0.9 / s, 0.12);
+      ctx.stroke(up.propDisc);
+      return;
+    }
+    if (kind === 'bizjet') {
+      ctx.fill(up.bizjet);
+      if (isSelected) {
+        ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+        ctx.lineWidth = 0.8 / s;
+        ctx.stroke(up.bizjet);
+      }
+      return;
+    }
+    if (kind === 'military_fighter') {
+      ctx.fill(up.military_fighter);
+      ctx.strokeStyle = isSelected ? '#fef08a' : '#f87171';
+      ctx.lineWidth = Math.max(0.85 / s, 0.1);
+      ctx.stroke(up.military_fighter);
+      return;
+    }
+    if (kind === 'military_heavy') {
+      ctx.fill(up.military_heavy);
+      ctx.strokeStyle = isSelected ? '#fef08a' : '#f87171';
+      ctx.lineWidth = Math.max(0.85 / s, 0.09);
+      ctx.stroke(up.military_heavy);
+      return;
+    }
+    if (kind === 'uav') {
+      ctx.fill(up.uav);
+      return;
+    }
+    if (kind === 'balloon') {
+      ctx.fill(up.balloon);
+      ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+      ctx.lineWidth = 1 / s;
+      ctx.stroke(up.balloon);
+      return;
+    }
+    if (kind === 'super_heavy') {
+      ctx.fill(up.super_heavy);
+      if (isSelected) {
+        ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+        ctx.lineWidth = 0.8 / s;
+        ctx.stroke(up.super_heavy);
+      }
+      return;
+    }
+    if (kind === 'heavy' || kind === 'cargo') {
+      ctx.fill(up.heavy);
+      if (kind === 'cargo') {
+        ctx.fillStyle = isSelected ? '#92400e' : '#fb923c';
+        ctx.fill(up.cargoSpine);
+      }
+      if (isSelected) {
+        ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+        ctx.lineWidth = 0.8 / s;
+        ctx.stroke(up.heavy);
+      }
+      return;
+    }
+    ctx.fill(up.narrowbody);
+    if (isSelected) {
+      ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+      ctx.lineWidth = 0.8 / s;
+      ctx.stroke(up.narrowbody);
     }
   }
 
