@@ -7,6 +7,7 @@ import { AIRPORTS } from './airports.js';
 import { LiveAdsbClient } from './opensky.js';
 import { AircraftEnrichmentService } from './enrichment.js';
 import { OceanicEstimator } from './oceanic-estimator.js';
+import { matchesFlightQuery } from '../public/aviation-meta.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -169,20 +170,67 @@ function sendPreEncoded(req, res, status, entry) {
 
 function filterFlights(flights, searchQuery) {
   if (!searchQuery) return flights;
-  const q = searchQuery.trim().toLowerCase();
+  const q = searchQuery.trim();
   if (!q) return flights;
-  return flights.filter((f) =>
-    (f.callsign && f.callsign.toLowerCase().includes(q)) ||
-    (f.iataFlight && f.iataFlight.toLowerCase().includes(q)) ||
-    (f.airlineName && f.airlineName.toLowerCase().includes(q)) ||
-    (f.origin && f.origin.toLowerCase().includes(q)) ||
-    (f.destination && f.destination.toLowerCase().includes(q)) ||
-    (f.icao24 && f.icao24.toLowerCase().includes(q)) ||
-    (f.registration && f.registration.toLowerCase().includes(q)) ||
-    (f.aircraftType && f.aircraftType.toLowerCase().includes(q)) ||
-    (f.originCountry && f.originCountry.toLowerCase().includes(q)) ||
-    (f.squawk && f.squawk.toLowerCase().includes(q))
-  );
+  return flights.filter((f) => matchesFlightQuery(f, q));
+}
+
+/**
+ * Zero-upstream-cost merge of already-cached route & aircraft metadata into live snapshot flights.
+ */
+export function mergeCachedEnrichment(f, enrichmentService) {
+  if (!f || !f.icao24 || !enrichmentService || typeof enrichmentService.peekCached !== 'function') {
+    return f;
+  }
+  const hit = enrichmentService.peekCached(f.icao24, f.callsign);
+  if (!hit || !hit.ok) return f;
+
+  const ac = hit.aircraft;
+  const fr = hit.flightroute;
+  let changed = false;
+  const next = { ...f };
+
+  if (ac) {
+    if ((!next.aircraftType || next.aircraftType === 'ADS-B') && ac.icaoType) {
+      next.aircraftType = ac.icaoType;
+      changed = true;
+    }
+    if ((!next.registration || next.registration.toUpperCase() === String(next.icao24).toUpperCase()) && ac.registration) {
+      next.registration = ac.registration;
+      changed = true;
+    }
+  }
+
+  if (fr) {
+    if (!next.iataFlight && fr.callsignIata) {
+      next.iataFlight = fr.callsignIata;
+      changed = true;
+    }
+    if (!next.airlineName && fr.airline?.name) {
+      next.airlineName = fr.airline.name;
+      changed = true;
+    }
+    const origCode = fr.origin?.iata || fr.origin?.icao || null;
+    const destCode = fr.destination?.iata || fr.destination?.icao || null;
+    if (!next.origin && origCode) {
+      next.origin = origCode;
+      changed = true;
+    }
+    if (!next.destination && destCode) {
+      next.destination = destCode;
+      changed = true;
+    }
+    if (!next.originCoords && typeof fr.origin?.lat === 'number' && typeof fr.origin?.lon === 'number') {
+      next.originCoords = [fr.origin.lat, fr.origin.lon];
+      changed = true;
+    }
+    if (!next.destCoords && typeof fr.destination?.lat === 'number' && typeof fr.destination?.lon === 'number') {
+      next.destCoords = [fr.destination.lat, fr.destination.lon];
+      changed = true;
+    }
+  }
+
+  return changed ? next : f;
 }
 
 /**
@@ -375,6 +423,10 @@ export function createRequestHandler(options = {}) {
         if (estimatedCount > 0) {
           combinedFlights = [...result.flights, ...estimated];
         }
+      }
+
+      if (enrichmentService && typeof enrichmentService.peekCached === 'function' && combinedFlights.length > 0) {
+        combinedFlights = combinedFlights.map((f) => mergeCachedEnrichment(f, enrichmentService));
       }
 
       if (serverless) {

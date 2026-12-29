@@ -74,13 +74,32 @@
 
     <!-- Mobile Quick Floating Controls (Zoom & Layer Toggle) -->
     <div class="mobile-fab-stack" aria-label="Quick map controls">
-      <button type="button" class="fab-btn" id="mobile-layers-btn" aria-label="Layers" title="Layers">⚙</button>
+      <button type="button" class="fab-btn" id="mobile-layers-btn" data-i18n-aria-label="mobileLayersAria" data-i18n-title="mobileLayersAria" aria-label="Layers & filters" title="Layers & filters">⚙</button>
       <button type="button" class="fab-btn" id="mobile-zoom-in-btn" data-i18n-aria-label="zoomInAria" aria-label="Zoom in">+</button>
       <button type="button" class="fab-btn" id="mobile-zoom-out-btn" data-i18n-aria-label="zoomOutAria" aria-label="Zoom out">−</button>
     </div>
 
     <!-- Bottom-Left Camera Presets & Layer Toggles -->
     <nav class="hud-bottom-left" id="hud-bottom" aria-label="Camera presets and map layers">
+      <div class="mobile-filter-legend" id="mobile-filter-legend">
+        <div class="mobile-alt-legend">
+          <span class="legend-title" data-i18n="legendAltTitle">ALT (FT)</span>
+          <span class="legend-item"><i class="swatch" style="background:#4ade80"></i>&lt;15k</span>
+          <span class="legend-item"><i class="swatch" style="background:#2dd4bf"></i>15-28k</span>
+          <span class="legend-item"><i class="swatch" style="background:#38bdf8"></i>28-37k</span>
+          <span class="legend-item"><i class="swatch" style="background:#fbbf24"></i>37k+</span>
+          <span class="legend-item"><i class="swatch" style="background:#c084fc"></i><span data-i18n="legendEstimated">Est.</span></span>
+        </div>
+        <div class="mobile-cat-chips">
+          <button type="button" class="legend-item legend-filter-btn" data-filter="heavy"><span data-i18n="filterHeavy">Heavy</span></button>
+          <button type="button" class="legend-item legend-filter-btn" data-filter="cargo"><span data-i18n="filterCargo">Cargo</span></button>
+          <button type="button" class="legend-item legend-filter-btn" data-filter="prop"><span data-i18n="filterProp">Prop</span></button>
+          <button type="button" class="legend-item legend-filter-btn" data-filter="heli"><span data-i18n="filterHeli">Heli</span></button>
+          <button type="button" class="legend-item legend-filter-btn" data-filter="military"><span data-i18n="filterMilitary">Mil</span></button>
+          <button type="button" class="legend-item legend-filter-btn" data-filter="estimated"><span data-i18n="legendEstimated">Est.</span></button>
+          <button type="button" class="legend-clear-btn mobile-clear-filter-btn hidden" data-i18n="filterClear">All ✕</button>
+        </div>
+      </div>
       <div class="layer-group" id="layer-group">
         <button type="button" class="toggle-btn" id="toggle-rotate" data-i18n="toggleRotate">Auto Rotate</button>
         <button type="button" class="toggle-btn active" id="toggle-daynight" data-i18n="toggleDayNight">Day/Night</button>
@@ -176,6 +195,7 @@
 
       <!-- Selected Flight Live ADS-B Telemetry Inspector -->
       <section id="flight-detail-view" class="panel-section hidden">
+        <button type="button" class="back-context-btn hidden" id="back-to-airport-btn"></button>
         <div class="panel-header">
           <div>
             <div class="detail-callsign-row">
@@ -193,22 +213,22 @@
 
         <!-- Real Origin -> Destination Route Card -->
         <div class="route-banner" id="detail-route-card">
-          <div class="route-endpoint">
+          <button type="button" class="route-endpoint route-endpoint-btn" id="detail-origin-btn" data-i18n-title="jumpAirportTitle" title="Open airport weather & flight board" disabled>
             <span class="route-endpoint-label" data-i18n="originLabel">ORIGIN</span>
             <span class="route-iata" id="detail-origin-iata">---</span>
             <span class="route-name" id="detail-origin-city">Lookup...</span>
-          </div>
+          </button>
           <div class="route-line-wrap">
             <div class="route-progress-track">
               <div class="route-progress-fill" id="detail-route-progress" style="width:0%"></div>
             </div>
             <span class="route-meta" id="detail-route-eta">Looking up route...</span>
           </div>
-          <div class="route-endpoint right">
+          <button type="button" class="route-endpoint right route-endpoint-btn" id="detail-dest-btn" data-i18n-title="jumpAirportTitle" title="Open airport weather & flight board" disabled>
             <span class="route-endpoint-label" data-i18n="destLabel">DESTINATION</span>
             <span class="route-iata" id="detail-dest-iata">---</span>
             <span class="route-name" id="detail-dest-city">Lookup...</span>
-          </div>
+          </button>
         </div>
 
         <!-- Real Aircraft Photo -->
@@ -300,6 +320,7 @@
 
       <!-- Selected Airport Live Board & METAR Weather View -->
       <section id="airport-detail-view" class="panel-section hidden">
+        <button type="button" class="back-context-btn hidden" id="back-to-flight-btn"></button>
         <div class="panel-header">
           <div>
             <div class="detail-callsign-row">
@@ -309,7 +330,10 @@
             </div>
             <p class="panel-subtitle" id="airport-name">Incheon Intl · Seoul</p>
           </div>
-          <button type="button" class="icon-close-btn" id="close-airport-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">×</button>
+          <div class="panel-header-actions">
+            <button type="button" class="secondary-btn compact-share-btn" id="share-airport-btn" data-i18n="shareBtn" data-i18n-title="shareAirportTitle" title="Copy shareable airport board link">Share</button>
+            <button type="button" class="icon-close-btn" id="close-airport-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">×</button>
+          </div>
         </div>
 
         <div class="metar-card" id="airport-metar-card">

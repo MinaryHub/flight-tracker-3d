@@ -20,8 +20,8 @@ export const I18N_DICTIONARY = {
     connectingLive: 'Connecting to live ADS-B...',
     livePrefix: 'Live',
     liveUnit: '',
-    searchPlaceholder: 'Search callsign, reg, ICAO24, country, type',
-    searchAriaLabel: 'Search live aircraft',
+    searchPlaceholder: 'Search flight, airport (ICN), airline, country, type',
+    searchAriaLabel: 'Search live aircraft and airports',
     closePanelAria: 'Close',
     zoomInAria: 'Zoom in',
     zoomOutAria: 'Zoom out',
@@ -230,7 +230,18 @@ export const I18N_DICTIONARY = {
     catB1: 'Glider',
     catB2: 'Lighter-than-air',
     catB4: 'Ultralight',
-    catB6: 'UAV / Drone'
+    catB6: 'UAV / Drone',
+
+    // Unified Airport Search, Breadcrumbs & Mobile Filters
+    airportSearchBadge: 'AIRPORT',
+    airportBoardAction: 'METAR · Board →',
+    listAirportAndFlightsSummary: '{airports} airports · {shown} of {total} flights',
+    listAirportsOnlySummary: '{airports} matching airports',
+    jumpAirportTitle: 'Open airport weather & flight board',
+    backToAirport: '← {code} Airport Board',
+    backToFlight: '← {callsign} Flight',
+    shareAirportTitle: 'Copy shareable airport board link',
+    mobileLayersAria: 'Layers & filters'
   },
 
   ko: {
@@ -251,8 +262,8 @@ export const I18N_DICTIONARY = {
     connectingLive: '실시간 ADS-B 연결 중...',
     livePrefix: '실시간',
     liveUnit: '대',
-    searchPlaceholder: '편명, 등록번호, ICAO24, 국적, 기종 검색',
-    searchAriaLabel: '실시간 항공기 검색',
+    searchPlaceholder: '편명, 공항(ICN/인천), 항공사, 국적, 기종 검색',
+    searchAriaLabel: '실시간 항공기 및 공항 검색',
     closePanelAria: '닫기',
     zoomInAria: '확대',
     zoomOutAria: '축소',
@@ -461,7 +472,18 @@ export const I18N_DICTIONARY = {
     catB1: '글라이더',
     catB2: '기구/비행선',
     catB4: '초경량기',
-    catB6: '무인기 (UAV)'
+    catB6: '무인기 (UAV)',
+
+    // Unified Airport Search, Breadcrumbs & Mobile Filters
+    airportSearchBadge: '공항',
+    airportBoardAction: '기상 · 전광판 →',
+    listAirportAndFlightsSummary: '공항 {airports}곳 · 항공기 {total}대 중 {shown}대',
+    listAirportsOnlySummary: '검색된 공항 {airports}곳',
+    jumpAirportTitle: '이 공항 기상 · 출도착 전광판 열기',
+    backToAirport: '← {code} 공항 전광판',
+    backToFlight: '← {callsign} 항공편',
+    shareAirportTitle: '이 공항 전광판 공유 링크 복사',
+    mobileLayersAria: '지도 레이어 및 기종 필터'
   }
 };
 

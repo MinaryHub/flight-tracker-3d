@@ -9,17 +9,33 @@ import {
 } from '../src/opensky.js';
 import { AircraftEnrichmentService, parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
 import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage } from '../src/oceanic-estimator.js';
-import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from '../public/aviation-meta.js';
+import {
+  resolveAircraftCountry,
+  decodeCallsign,
+  classifyAircraftIcon,
+  matchesFlightQuery,
+  matchAirportsQuery
+} from '../public/aviation-meta.js';
 import { I18N_DICTIONARY, getLang, setLang, t, applyDomTranslations } from '../public/i18n.js';
 import { PLACE_LABELS } from '../public/places-data.js';
-import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient } from '../public/flight-engine.js';
-import { createAppServer, createRequestHandler, createIpRateLimiter, parseMetarResponse, compactFlightForList } from '../src/server.js';
+import { probeBackendHealth, detectBackendConnection, LiveBrowserAdsbClient, STATIC_AIRPORTS } from '../public/flight-engine.js';
+import {
+  createAppServer,
+  createRequestHandler,
+  createIpRateLimiter,
+  parseMetarResponse,
+  compactFlightForList,
+  mergeCachedEnrichment
+} from '../src/server.js';
 import { normalizeVercelRequestUrl, getVercelWaitUntil } from '../api/index.js';
 import {
   buildAircraftOccupancyGrid,
   countAircraftInBox,
   getPlaceZoomPolicy,
-  selectPlaceLabelPlacement
+  selectPlaceLabelPlacement,
+  screenToLatLon,
+  computeZoomToCursorCamera,
+  formatAtcTagLabel
 } from '../public/globe.js';
 
 test('classifyAircraftIcon distinguishes aircraft by size and purpose', () => {
@@ -2092,6 +2108,258 @@ test('40. Place label collision avoidance dodges aircraft icons and enforces zoo
   assert.ok(allowed);
   assert.equal(allowed.hits, 1);
 });
+
+test('41. Unified bilingual search matches EN/KO nationality, ISO, EN/KO airlines, and ranked airports', async () => {
+  const flight = {
+    icao24: '71be81',
+    callsign: 'KAL081',
+    registration: 'HL8208',
+    originCountry: '대한민국',
+    aircraftType: 'B77W'
+  };
+
+  assert.equal(matchesFlightQuery(flight, 'korea'), true, 'Expected English country search to match Korean aircraft');
+  assert.equal(matchesFlightQuery(flight, 'South Korea'), true);
+  assert.equal(matchesFlightQuery(flight, '대한민국'), true);
+  assert.equal(matchesFlightQuery(flight, 'kr'), true, 'Expected 2-letter ISO search to match');
+  assert.equal(matchesFlightQuery(flight, 'Korean Air'), true, 'Expected English airline search to match');
+  assert.equal(matchesFlightQuery(flight, '대한항공'), true, 'Expected Korean airline search to match');
+  assert.equal(matchesFlightQuery(flight, 'KE81'), true, 'Expected decoded IATA flight number to match');
+  assert.equal(matchesFlightQuery(flight, 'Lufthansa'), false);
+
+  const byIata = matchAirportsQuery(STATIC_AIRPORTS, 'ICN');
+  assert.equal(byIata[0]?.iata, 'ICN');
+  const byIcao = matchAirportsQuery(STATIC_AIRPORTS, 'RKSI');
+  assert.equal(byIcao[0]?.iata, 'ICN');
+  const byKo = matchAirportsQuery(STATIC_AIRPORTS, '인천');
+  assert.equal(byKo[0]?.iata, 'ICN');
+  const byEn = matchAirportsQuery(STATIC_AIRPORTS, 'Heathrow');
+  assert.equal(byEn[0]?.iata, 'LHR');
+  const byCity = matchAirportsQuery(STATIC_AIRPORTS, 'Seoul');
+  assert.equal(byCity.some((a) => a.iata === 'ICN') && byCity.some((a) => a.iata === 'GMP'), true);
+
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.match(html, /<button[^>]*id="detail-origin-btn"[^>]*>/);
+  assert.match(html, /<button[^>]*id="detail-dest-btn"[^>]*>/);
+});
+
+test('42. Zoom-to-cursor camera solver locks geographic point under pointer and formatAtcTagLabel formats FL trends', () => {
+  const cx = 640;
+  const cy = 400;
+  const baseRadius = 280;
+  const camLat = 36.0;
+  const camLon = 127.5;
+  const currentZoom = 1.55;
+  const nextZoom = 6.2;
+  const px = 712;
+  const py = 338;
+
+  const anchor = screenToLatLon(px, py, cx, cy, baseRadius * currentZoom, camLat, camLon);
+  assert.ok(anchor, 'Expected cursor on globe disc to resolve geographic coordinates');
+
+  const solved = computeZoomToCursorCamera({
+    px,
+    py,
+    cx,
+    cy,
+    baseRadius,
+    camLat,
+    camLon,
+    currentZoom,
+    nextZoom
+  });
+  assert.equal(solved.zoom, nextZoom);
+
+  // Re-check where the exact same pixel (px, py) maps after moving camera to solved (lat, lon, nextZoom)
+  const after = screenToLatLon(px, py, cx, cy, baseRadius * nextZoom, solved.lat, solved.lon);
+  assert.ok(after);
+  assert.ok(Math.abs(after.lat - anchor.lat) < 1e-4, `Expected cursor lat locked (${after.lat} vs ${anchor.lat})`);
+  assert.ok(Math.abs(after.lon - anchor.lon) < 1e-4, `Expected cursor lon locked (${after.lon} vs ${anchor.lon})`);
+
+  // Off-planet cursor falls back to center zoom without NaN
+  const offDisc = computeZoomToCursorCamera({
+    px: 10,
+    py: 10,
+    cx,
+    cy,
+    baseRadius,
+    camLat,
+    camLon,
+    currentZoom: 1.0,
+    nextZoom: 2.0
+  });
+  assert.equal(offDisc.lat, camLat);
+  assert.equal(offDisc.lon, camLon);
+
+  // ATC Tag formatting
+  assert.equal(
+    formatAtcTagLabel({ callsign: 'KAL081', iataFlight: 'KE81', altitudeFt: 35000, verticalRateFpm: 900 }, 5.0),
+    'KE81 · FL350↑'
+  );
+  assert.equal(
+    formatAtcTagLabel({ callsign: 'AAR102', altitudeFt: 8400, verticalRateFpm: -750 }, 6.0),
+    'AAR102 · 8.4k↓'
+  );
+  assert.equal(
+    formatAtcTagLabel({ callsign: 'KAL081', iataFlight: 'KE81', altitudeFt: 35000, estimated: true }, 3.5),
+    '~KE81'
+  );
+  assert.equal(
+    formatAtcTagLabel({ callsign: 'UAL901', squawk: '7700', altitudeFt: 18000 }, 3.5),
+    '🚨 7700 UAL901'
+  );
+});
+
+test('43. AircraftEnrichmentService shares Upstash Redis cache across instances and /api/flights merges cached routes at zero upstream cost', async () => {
+  const origFetch = globalThis.fetch;
+  const redisStore = new Map();
+  let adsbdbCalls = 0;
+
+  try {
+    globalThis.fetch = async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('127.0.0.1') || s.includes('localhost')) {
+        return origFetch(url, opts);
+      }
+      if (s.startsWith('https://fake-upstash.test')) {
+        if (s.includes('/get/')) {
+          const key = decodeURIComponent(s.split('/get/')[1]);
+          return {
+            ok: true,
+            status: 200,
+            async json() { return { result: redisStore.get(key) || null }; }
+          };
+        }
+        const cmd = JSON.parse(opts.body || '[]');
+        if (cmd[0] === 'SET') {
+          redisStore.set(cmd[1], cmd[2]);
+        }
+        return { ok: true, status: 200, async json() { return { result: 'OK' }; } };
+      }
+      if (s.includes('api.adsbdb.com')) {
+        adsbdbCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              response: {
+                aircraft: {
+                  type: '777-3B5ER',
+                  icao_type: 'B77W',
+                  manufacturer: 'Boeing',
+                  registration: 'HL8008',
+                  url_photo_thumbnail: 'https://img.test/hl8008.jpg'
+                },
+                flightroute: {
+                  callsign_iata: 'KE81',
+                  airline: { name: 'Korean Air', iata: 'KE', icao: 'KAL' },
+                  origin: { iata_code: 'ICN', icao_code: 'RKSI', name: 'Incheon Intl', municipality: 'Seoul', latitude: 37.46, longitude: 126.44 },
+                  destination: { iata_code: 'JFK', icao_code: 'KJFK', name: 'John F Kennedy', municipality: 'New York', latitude: 40.64, longitude: -73.78 }
+                }
+              }
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    };
+
+    const instanceA = new AircraftEnrichmentService({
+      upstashUrl: 'https://fake-upstash.test',
+      upstashToken: 'tok'
+    });
+    const resA = await instanceA.lookup('71be88', 'KAL081');
+    assert.equal(resA.ok, true);
+    assert.equal(adsbdbCalls, 1);
+    assert.equal(instanceA.getStats().redisWrites, 1);
+
+    // Separate cold serverless instance B hits shared Redis -> 0 new adsbdb calls!
+    const instanceB = new AircraftEnrichmentService({
+      upstashUrl: 'https://fake-upstash.test',
+      upstashToken: 'tok'
+    });
+    const resB = await instanceB.lookup('71be88', 'KAL081');
+    assert.equal(resB.ok, true);
+    assert.equal(resB.redisCached, true);
+    assert.equal(adsbdbCalls, 1, 'Expected cold instance B to reuse Redis cache with 0 upstream calls');
+    assert.equal(instanceB.getStats().redisHits, 1);
+
+    // Zero-cost merge into /api/flights snapshot + bilingual ?q=Korea search
+    const rawFlight = {
+      icao24: '71be88',
+      callsign: 'KAL081',
+      lat: 38.0,
+      lon: 140.0,
+      altitudeFt: 35000,
+      speedKts: 490,
+      heading: 65,
+      aircraftType: 'ADS-B',
+      registration: '71BE88',
+      originCountry: '대한민국',
+      source: 'adsbfi',
+      lastContact: 1700000000
+    };
+    const merged = mergeCachedEnrichment(rawFlight, instanceB);
+    assert.equal(merged.origin, 'ICN');
+    assert.equal(merged.destination, 'JFK');
+    assert.equal(merged.aircraftType, 'B77W');
+    assert.equal(merged.registration, 'HL8008');
+    assert.equal(merged.iataFlight, 'KE81');
+
+    const mockAdsb = {
+      async fetchLiveFlights() {
+        return { ok: true, source: 'adsb-global', updatedAt: Date.now(), totalRaw: 1, flights: [rawFlight] };
+      },
+      getStatus() { return { authenticated: false }; }
+    };
+    const server = createAppServer({ adsbClient: mockAdsb, enrichmentService: instanceB, snapshotCacheMs: 0 });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+      const snap = await (await fetch(`http://127.0.0.1:${port}/api/flights?q=Korea`)).json();
+      assert.equal(snap.count, 1, 'Expected server /api/flights?q=Korea to match Korean aircraft');
+      assert.equal(snap.flights[0].origin, 'ICN');
+      assert.equal(snap.flights[0].destination, 'JFK');
+      assert.equal(snap.flights[0].aircraftType, 'B77W');
+      assert.equal(adsbdbCalls, 1, 'Expected snapshot merge to perform 0 extra upstream enrichment calls');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('44. Mobile filter & altitude legend drawer and touch swipe-dismiss CSS are wired cleanly', async () => {
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+
+  assert.match(html, /id="mobile-filter-legend"/);
+  assert.match(html, /class="legend-clear-btn mobile-clear-filter-btn hidden"/);
+  assert.match(css, /\.mobile-filter-legend\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(css, /\.hud-bottom-left\.layers-open\s+\.mobile-filter-legend\s*\{\s*display:\s*flex;/);
+  assert.match(css, /\.sheet-handle-bar\s*\{[\s\S]*touch-action:\s*none;/);
+});
+
+test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-motion accessibility are present', async () => {
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+  const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const swJs = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+
+  assert.match(html, /id="share-airport-btn"/);
+  assert.match(html, /id="back-to-airport-btn"/);
+  assert.match(html, /id="back-to-flight-btn"/);
+  assert.match(appJs, /pendingDeepLinkAirport/);
+  assert.match(appJs, /shareParams\.set\('airport'/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(swJs, /aeroglobe-static-v8/);
+});
+
 
 
 

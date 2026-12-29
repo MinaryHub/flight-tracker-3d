@@ -218,6 +218,127 @@ export function selectPlaceLabelPlacement(candidates, placedBoxes, aircraftGrid,
   return best;
 }
 
+/**
+ * Inverse orthographic projection: convert 2D canvas coordinates (px, py) on the globe disc into geographic (lat, lon).
+ * Returns null when (px, py) falls outside the visible planet disc.
+ */
+export function screenToLatLon(px, py, cx, cy, R, camLat, camLon) {
+  if (!R || R <= 0) return null;
+  const rx = (px - cx) / R;
+  const ry = -(py - cy) / R;
+  const r2 = rx * rx + ry * ry;
+  if (r2 > 1) return null;
+  const rz = Math.sqrt(Math.max(0, 1 - r2));
+
+  const latRad = camLat * DEG2RAD;
+  const lonRad = -camLon * DEG2RAD;
+  const cosLat = Math.cos(latRad);
+  const sinLat = Math.sin(latRad);
+  const cosLon = Math.cos(lonRad);
+  const sinLon = Math.sin(lonRad);
+
+  // Inverse X rotation (-camLat)
+  const x1 = rx;
+  const y1 = ry * cosLat + rz * sinLat;
+  const z1 = -ry * sinLat + rz * cosLat;
+
+  // Inverse Y rotation (+camLon)
+  const vx = x1 * cosLon - z1 * sinLon;
+  const vy = y1;
+  const vz = x1 * sinLon + z1 * cosLon;
+
+  const lat = Math.asin(Math.max(-1, Math.min(1, vy))) * RAD2DEG;
+  const lon = Math.atan2(vx, vz) * RAD2DEG;
+  return { lat, lon };
+}
+
+/**
+ * Closed-form camera solver that keeps the geographic point under (px, py) anchored at (px, py) while zooming from currentZoom to nextZoom.
+ */
+export function computeZoomToCursorCamera({
+  px,
+  py,
+  cx,
+  cy,
+  baseRadius,
+  camLat,
+  camLon,
+  currentZoom,
+  nextZoom,
+  maxLat = 84
+}) {
+  const curR = baseRadius * currentZoom;
+  const pt = screenToLatLon(px, py, cx, cy, curR, camLat, camLon);
+  if (!pt) {
+    return { lat: camLat, lon: camLon, zoom: nextZoom };
+  }
+
+  const nextR = Math.max(1e-3, baseRadius * nextZoom);
+  let rx2 = (px - cx) / nextR;
+  let ry2 = -(py - cy) / nextR;
+
+  const v = latLonToVec3(pt.lat, pt.lon);
+  const vx = v[0];
+  const vy = v[1];
+  const vz = v[2];
+  const cosPtLatSq = Math.max(0, 1 - vy * vy);
+  const maxRx = Math.sqrt(Math.max(0, cosPtLatSq - 1e-6)) * 0.998;
+
+  // Clamp gracefully if zooming out moves cursor past the limb or if point latitude cannot reach horizontal offset rx2
+  const r2Next = rx2 * rx2 + ry2 * ry2;
+  if (r2Next > 0.985) {
+    const scale = Math.sqrt(0.985 / r2Next);
+    rx2 *= scale;
+    ry2 *= scale;
+  }
+  if (Math.abs(rx2) > maxRx) {
+    const scale = maxRx > 0 ? maxRx / Math.abs(rx2) : 0;
+    rx2 *= scale;
+    ry2 *= scale;
+  }
+
+  const rz2 = Math.sqrt(Math.max(0, 1 - rx2 * rx2 - ry2 * ry2));
+  const z1 = Math.sqrt(Math.max(0, cosPtLatSq - rx2 * rx2));
+  const y1 = vy;
+
+  const newLatDeg = Math.atan2(y1 * rz2 - z1 * ry2, y1 * ry2 + z1 * rz2) * RAD2DEG;
+  const lonRad = (cosPtLatSq > 1e-7)
+    ? Math.atan2(vz * rx2 - vx * z1, vx * rx2 + vz * z1)
+    : (-camLon * DEG2RAD);
+  const rawNewLon = -lonRad * RAD2DEG;
+  const diffLon = ((rawNewLon - camLon + 540) % 360) - 180;
+
+  return {
+    lat: Math.max(-maxLat, Math.min(maxLat, newLatDeg)),
+    lon: camLon + diffLon,
+    zoom: nextZoom
+  };
+}
+
+/**
+ * Format compact ATC radar callsign + flight-level + vertical trend tag for zoomed-in globe views.
+ */
+export function formatAtcTagLabel(flight, zoom) {
+  if (!flight) return '';
+  const isEstimated = Boolean(flight.estimated);
+  const isEmergency = !isEstimated && (flight.squawk === '7700' || flight.squawk === '7600' || flight.squawk === '7500');
+  const ident = flight.iataFlight || flight.callsign || flight.icao24 || '';
+  if (isEmergency) {
+    return `🚨 ${flight.squawk} ${flight.callsign || ident}`;
+  }
+  const base = `${isEstimated ? '~' : ''}${ident}`;
+  if (zoom >= 4.5 && typeof flight.altitudeFt === 'number' && flight.altitudeFt > 0) {
+    const vr = flight.verticalRateFpm || 0;
+    const trend = vr > 350 ? '↑' : (vr < -350 ? '↓' : '');
+    const fl = Math.round(flight.altitudeFt / 100);
+    const flStr = flight.altitudeFt >= 10000
+      ? `FL${String(fl).padStart(3, '0')}`
+      : `${(flight.altitudeFt / 1000).toFixed(1)}k`;
+    return `${base} · ${flStr}${trend}`;
+  }
+  return base;
+}
+
 export class Globe3D {
   constructor(canvas, options = {}) {
     this.canvas = canvas;
@@ -285,12 +406,25 @@ export class Globe3D {
     this._baseCachedAirports = [];
     this._baseCacheRedraws = 0;
 
-    // Interaction state
+    // Interaction & accessibility state
     this.isDragging = false;
     this.dragMoved = false;
     this.lastPointer = { x: 0, y: 0 };
     this.velocityLon = 0;
     this.velocityLat = 0;
+    this._wheelSettleTimer = null;
+    this.reducedMotion = Boolean(
+      options.reducedMotion ??
+      (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+    );
+    if (typeof window !== 'undefined' && window.matchMedia) {
+      try {
+        const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        mq.addEventListener?.('change', (ev) => { this.reducedMotion = Boolean(ev.matches); });
+      } catch {
+        // Ignore legacy matchMedia listener errors
+      }
+    }
     this.lastFrameTime = performance.now();
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -373,6 +507,27 @@ export class Globe3D {
     let diff = ((lon - this.targetLon + 540) % 360) - 180;
     this.targetLon += diff;
     this.targetZoom = Math.max(this.minZoom, Math.min(this.maxZoom, zoom));
+    if (this.reducedMotion) {
+      this.camLat = this.targetLat;
+      this.camLon = this.targetLon;
+      this.zoom = this.targetZoom;
+      this.velocityLat = 0;
+      this.velocityLon = 0;
+    }
+  }
+
+  _getBaseRadius() {
+    return this.width < this.height
+      ? Math.min(this.width * 0.45, this.height * 0.36)
+      : Math.min(this.width, this.height) * 0.39;
+  }
+
+  _scheduleCameraSettled(delayMs = 320) {
+    if (this._wheelSettleTimer) clearTimeout(this._wheelSettleTimer);
+    this._wheelSettleTimer = setTimeout(() => {
+      this._wheelSettleTimer = null;
+      this.onCameraSettled({ lat: this.targetLat, lon: this.targetLon, zoom: this.targetZoom });
+    }, delayMs);
   }
 
   resize() {
@@ -456,9 +611,7 @@ export class Globe3D {
           this.dragMoved = true;
           this.followSelected = false;
         }
-        const baseRadius = this.width < this.height
-          ? Math.min(this.width * 0.45, this.height * 0.36)
-          : Math.min(this.width, this.height) * 0.39;
+        const baseRadius = this._getBaseRadius();
         const R = Math.max(80, baseRadius * this.zoom);
         const degPerPx = RAD2DEG / R;
         const cosLat = Math.max(0.2, Math.cos(this.camLat * DEG2RAD));
@@ -547,18 +700,49 @@ export class Globe3D {
       this.onHoverFlight(null, { x: 0, y: 0 });
     });
 
+    const zoomAtPointer = (clientX, clientY, nextZoom, disengageFollow = false) => {
+      const clampedZoom = Math.max(this.minZoom, Math.min(this.maxZoom, nextZoom));
+      if (disengageFollow) this.followSelected = false;
+      if (!this.followSelected) {
+        const rect = el.getBoundingClientRect();
+        const px = clientX - rect.left;
+        const py = clientY - rect.top;
+        const solved = computeZoomToCursorCamera({
+          px,
+          py,
+          cx: this.width * 0.5,
+          cy: this.height * 0.5,
+          baseRadius: this._getBaseRadius(),
+          camLat: this.targetLat,
+          camLon: this.targetLon,
+          currentZoom: this.targetZoom,
+          nextZoom: clampedZoom,
+          maxLat: 84
+        });
+        this.targetLat = solved.lat;
+        this.targetLon = solved.lon;
+      }
+      this.targetZoom = clampedZoom;
+      if (this.reducedMotion) {
+        this.camLat = this.targetLat;
+        this.camLon = this.targetLon;
+        this.zoom = this.targetZoom;
+      }
+      this._scheduleCameraSettled();
+    };
+
     el.addEventListener(
       'wheel',
       (e) => {
         e.preventDefault();
         const factor = Math.exp(-e.deltaY * 0.0018);
-        this.targetZoom = Math.max(this.minZoom, Math.min(this.maxZoom, this.targetZoom * factor));
+        zoomAtPointer(e.clientX, e.clientY, this.targetZoom * factor, false);
       },
       { passive: false }
     );
 
-    el.addEventListener('dblclick', () => {
-      this.targetZoom = Math.min(this.maxZoom, this.targetZoom * 2.0);
+    el.addEventListener('dblclick', (e) => {
+      zoomAtPointer(e.clientX, e.clientY, this.targetZoom * 2.0, true);
     });
   }
 
@@ -814,12 +998,12 @@ export class Globe3D {
       : null;
     const selectedForRing = selectedAirport || (selectedFlight && this.zoom >= 1.4 ? selectedFlight : null);
 
+    const labelBoxes = [];
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, R, 0, Math.PI * 2);
     ctx.clip();
 
-    const labelBoxes = [];
     if (this.options.showPlaces) {
       this._drawPlaces(ctx, mat, cx, cy, R, isLight, labelBoxes, aircraftGrid);
     }
@@ -846,7 +1030,7 @@ export class Globe3D {
     }
 
     // 10. Aircraft Markers (depth-sorted, elevated in 3D space)
-    this._drawFlights(ctx, projectedFlights, isLight, now);
+    this._drawFlights(ctx, projectedFlights, isLight, now, labelBoxes, aircraftGrid);
 
     ctx.restore();
   }
@@ -1655,10 +1839,13 @@ export class Globe3D {
     return projected;
   }
 
-  _drawFlights(ctx, projected, isLight, now) {
+  _drawFlights(ctx, projected, isLight, now, placedBoxes = [], aircraftGrid = null) {
     const dense = projected.length > 700;
     const densityScale = projected.length > 1800 ? 0.72 : (projected.length > 900 ? 0.85 : 1);
     const baseSize = Math.min(16.0, (4.4 + Math.log2(Math.max(1, this.zoom)) * 2.15) * densityScale);
+    const bounds = { minX: 6, minY: 6, maxX: this.width - 6, maxY: this.height - 6 };
+    const maxAmbientTags = this.zoom >= 10 ? 50 : (this.zoom >= 5.5 ? 34 : (this.zoom >= 4.2 ? 24 : 14));
+    let ambientTagsPlaced = 0;
 
     for (const item of projected) {
       const { flight, x, y, z, angle, tail, surface } = item;
@@ -1722,7 +1909,7 @@ export class Globe3D {
 
       // Emergency squawk pulsing crimson rings (7700 / 7600 / 7500)
       if (isEmergency) {
-        const wave = ((now * 0.0022) % 1);
+        const wave = this.reducedMotion ? 0.35 : ((now * 0.0022) % 1);
         ctx.save();
         ctx.strokeStyle = `rgba(239, 68, 68, ${(1 - wave) * 0.9})`;
         ctx.lineWidth = 2.0;
@@ -1751,7 +1938,7 @@ export class Globe3D {
 
       // Selection reticle pulse
       if (isSelected || isHovered) {
-        const pulse = isSelected ? (1 + Math.sin(now * 0.006) * 0.14) : 1;
+        const pulse = (isSelected && !this.reducedMotion) ? (1 + Math.sin(now * 0.006) * 0.14) : 1;
         ctx.save();
         if (isEstimated) ctx.setLineDash([4, 3]);
         ctx.strokeStyle = isSelected ? (isEstimated ? '#d8b4fe' : '#fbbf24') : color;
@@ -1799,30 +1986,56 @@ export class Globe3D {
 
       ctx.restore();
 
-      // Callsign (+ altitude when zoomed deep in, or emergency squawk badge at any zoom)
-      if (isSelected || isEmergency || (this.zoom >= 3.2 && z > 0.35)) {
+      // Collision-free inline ATC radar callsign + flight-level tag
+      const isPriorityTag = isSelected || isEmergency;
+      const wantAmbientTag = !isPriorityTag && !isHovered && this.zoom >= 3.2 && z > 0.35 && ambientTagsPlaced < maxAmbientTags;
+      if (isPriorityTag || wantAmbientTag) {
         ctx.save();
-        ctx.font = `${(isSelected || isEmergency) ? '700' : '600'} 10px ui-monospace, SFMono-Regular, Menlo, monospace`;
-        const baseLabel = isEmergency
-          ? `🚨 ${flight.squawk} ${flight.callsign || flight.icao24}`
-          : ((isEstimated ? '~' : '') + (flight.callsign || flight.icao24));
-        const label = (!isSelected && !isEmergency && this.zoom >= 6.5 && flight.altitudeFt)
-          ? `${baseLabel} ${Math.round(flight.altitudeFt / 1000)}k`
-          : baseLabel;
+        ctx.font = `${isPriorityTag ? '700' : '600'} 10px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        const label = formatAtcTagLabel(flight, this.zoom);
         const tw = ctx.measureText(label).width + 8;
-        ctx.fillStyle = isEmergency
-          ? 'rgba(153, 27, 27, 0.92)'
-          : (isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(6, 15, 29, 0.84)');
-        ctx.beginPath();
-        ctx.roundRect(x + s + 5, y - 8, tw, 16, 4);
-        ctx.fill();
-        ctx.fillStyle = isEmergency
-          ? '#fecaca'
-          : isSelected
-            ? (isEstimated ? '#d8b4fe' : (isLight ? '#b45309' : '#fde047'))
-            : (isEstimated ? '#d8b4fe' : (isLight ? '#0f172a' : '#e2e8f0'));
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, x + s + 9, y + 0.5);
+        const pad = Math.max(8.5, s + 5.5);
+        const candidates = [
+          // Right
+          { pillX: x + pad, pillY: y - 8, box: [x + pad, y - 8, x + pad + tw, y + 8], offsetPenalty: 0 },
+          // Left
+          { pillX: x - pad - tw, pillY: y - 8, box: [x - pad - tw, y - 8, x - pad, y + 8], offsetPenalty: 1 },
+          // Above
+          { pillX: x - tw * 0.5, pillY: y - pad - 15, box: [x - tw * 0.5, y - pad - 15, x + tw * 0.5, y - pad + 1], offsetPenalty: 2 },
+          // Below
+          { pillX: x - tw * 0.5, pillY: y + pad - 1, box: [x - tw * 0.5, y + pad - 1, x + tw * 0.5, y + pad + 15], offsetPenalty: 3 }
+        ];
+
+        const chosen = isPriorityTag
+          ? (selectPlaceLabelPlacement(candidates, placedBoxes, aircraftGrid, Infinity, bounds) ||
+             selectPlaceLabelPlacement(candidates, [], aircraftGrid, Infinity, null) ||
+             candidates[0])
+          : selectPlaceLabelPlacement(candidates, placedBoxes, aircraftGrid, 0, bounds);
+
+        if (chosen) {
+          placedBoxes.push(chosen.box);
+          if (!isPriorityTag) ambientTagsPlaced++;
+
+          ctx.fillStyle = isEmergency
+            ? 'rgba(153, 27, 27, 0.92)'
+            : (isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(6, 15, 29, 0.86)');
+          ctx.beginPath();
+          ctx.roundRect(chosen.pillX, chosen.pillY, tw, 16, 4);
+          ctx.fill();
+          if (isPriorityTag) {
+            ctx.strokeStyle = isEmergency ? 'rgba(252, 165, 165, 0.7)' : 'rgba(251, 191, 36, 0.65)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+          ctx.fillStyle = isEmergency
+            ? '#fecaca'
+            : isSelected
+              ? (isEstimated ? '#d8b4fe' : (isLight ? '#b45309' : '#fde047'))
+              : (isEstimated ? '#d8b4fe' : (isLight ? '#0f172a' : '#e2e8f0'));
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, chosen.pillX + 4, chosen.pillY + 8.5);
+        }
         ctx.restore();
       }
     }
@@ -1847,7 +2060,7 @@ export class Globe3D {
       ctx.fill();
 
       // Spinning 4-blade main rotor centered on cabin
-      const spin = (now * 0.011) % (Math.PI * 2);
+      const spin = this.reducedMotion ? 0.785 : ((now * 0.011) % (Math.PI * 2));
       ctx.save();
       ctx.translate(s * 0.18, 0);
       ctx.rotate(spin);

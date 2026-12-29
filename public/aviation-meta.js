@@ -521,3 +521,91 @@ export function classifyAircraftIcon(flight) {
   return { kind: 'narrowbody', labelKo: '중형 여객기', labelEn: 'Narrowbody Jet', scale: 0.98, role: 'commercial' };
 }
 
+/**
+ * Bilingual (EN + KO) flight search matcher across callsign, IATA flight, airline, country, ISO, route, reg, hex, type, and squawk.
+ */
+export function matchesFlightQuery(flight, rawQuery) {
+  if (!flight) return false;
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return true;
+
+  if (
+    (flight.callsign && String(flight.callsign).toLowerCase().includes(q)) ||
+    (flight.iataFlight && String(flight.iataFlight).toLowerCase().includes(q)) ||
+    (flight.airlineName && String(flight.airlineName).toLowerCase().includes(q)) ||
+    (flight.origin && String(flight.origin).toLowerCase().includes(q)) ||
+    (flight.destination && String(flight.destination).toLowerCase().includes(q)) ||
+    (flight.icao24 && String(flight.icao24).toLowerCase().includes(q)) ||
+    (flight.registration && String(flight.registration).toLowerCase().includes(q)) ||
+    (flight.aircraftType && String(flight.aircraftType).toLowerCase().includes(q)) ||
+    (flight.originCountry && String(flight.originCountry).toLowerCase().includes(q)) ||
+    (flight.countryNameEn && String(flight.countryNameEn).toLowerCase().includes(q)) ||
+    (flight.squawk && String(flight.squawk).toLowerCase().includes(q))
+  ) {
+    return true;
+  }
+
+  const country = flight._resolvedCountry ||
+    (flight._resolvedCountry = resolveAircraftCountry(flight.icao24, flight.registration, flight.originCountry));
+  if (country) {
+    if (country.nameKo && country.nameKo.toLowerCase().includes(q)) return true;
+    if (country.nameEn && country.nameEn.toLowerCase().includes(q)) return true;
+    if (q.length === 2 && country.iso && country.iso.toLowerCase() === q) return true;
+  }
+
+  if (flight.callsign) {
+    const cs = flight._decodedCs !== undefined
+      ? flight._decodedCs
+      : (flight._decodedCs = decodeCallsign(flight.callsign));
+    if (cs) {
+      if (cs.iataFlight && cs.iataFlight.toLowerCase().includes(q)) return true;
+      if (cs.airlineKo && cs.airlineKo.toLowerCase().includes(q)) return true;
+      if (cs.airlineEn && cs.airlineEn.toLowerCase().includes(q)) return true;
+      if (q.length >= 2 && cs.iataCode && cs.iataCode.toLowerCase() === q) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Ranked bilingual airport search across IATA, ICAO, Korean name, English name, and city.
+ */
+export function matchAirportsQuery(airports, rawQuery, limit = 5) {
+  if (!Array.isArray(airports) || airports.length === 0) return [];
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return [];
+
+  const scored = [];
+  for (let i = 0; i < airports.length; i++) {
+    const apt = airports[i];
+    if (!apt) continue;
+    const iata = String(apt.iata || '').toLowerCase();
+    const icao = String(apt.icao || '').toLowerCase();
+    const nameKo = String(apt.name || '').toLowerCase();
+    const nameEn = String(apt.en || '').toLowerCase();
+    const city = String(apt.city || '').toLowerCase();
+
+    let score = 0;
+    if ((iata && iata === q) || (icao && icao === q)) {
+      score = 100;
+    } else if (q.length >= 2 && ((iata && iata.startsWith(q)) || (icao && icao.startsWith(q)))) {
+      score = 82;
+    } else if (q.length >= 2 && ((city && city === q) || (nameKo && nameKo === q) || (nameEn && nameEn === q))) {
+      score = 72;
+    } else if (q.length >= 2 && ((city && city.startsWith(q)) || (nameKo && nameKo.startsWith(q)) || (nameEn && nameEn.startsWith(q)))) {
+      score = 58;
+    } else if (q.length >= 2 && ((city && city.includes(q)) || (nameKo && nameKo.includes(q)) || (nameEn && nameEn.includes(q)))) {
+      score = 42;
+    }
+
+    if (score > 0) {
+      scored.push({ apt, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || String(a.apt.iata || '').localeCompare(String(b.apt.iata || '')));
+  return scored.slice(0, limit).map((s) => s.apt);
+}
+
+

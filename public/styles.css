@@ -1623,6 +1623,206 @@ body.light-theme .apt-filter-btn.active {
   color: #0369a1;
 }
 
+/* Unified Airport Search Cards in List Panel */
+.airport-search-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(14, 42, 72, 0.58);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.airport-search-row:hover,
+.airport-search-row:focus-visible {
+  background: rgba(22, 62, 104, 0.78);
+  border-color: rgba(56, 189, 248, 0.72);
+  outline: none;
+}
+
+.airport-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  margin-right: 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(56, 189, 248, 0.22);
+  color: var(--accent-sky);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+.airport-board-action {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-sky);
+  white-space: nowrap;
+}
+
+/* Clickable Origin / Destination Airport Jump Buttons */
+.route-endpoint-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 4px 6px;
+  margin: -4px -6px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.route-endpoint-btn.right {
+  text-align: right;
+  align-items: flex-end;
+}
+
+.route-endpoint-btn:not(:disabled):hover,
+.route-endpoint-btn:not(:disabled):focus-visible {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.42);
+  outline: none;
+}
+
+.route-endpoint-btn:not(:disabled):hover .route-iata {
+  color: var(--accent-sky);
+}
+
+.route-endpoint-btn:disabled {
+  cursor: default;
+}
+
+/* Context Back Breadcrumb & Airport Header Share Button */
+.back-context-btn {
+  align-self: flex-start;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 34, 58, 0.62);
+  color: var(--accent-sky);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 9px;
+  margin-bottom: -4px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.back-context-btn:hover,
+.back-context-btn:focus-visible {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.55);
+  outline: none;
+}
+
+.panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.compact-share-btn {
+  padding: 4px 9px;
+  font-size: 11px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Mobile Filter & Altitude Legend Drawer (desktop hidden, mobile shown inside layers-open) */
+.mobile-filter-legend {
+  display: none;
+}
+
+@media (max-width: 780px) {
+  .hud-bottom-left.layers-open .mobile-filter-legend {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .mobile-alt-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .mobile-cat-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .mobile-cat-chips .legend-filter-btn {
+    border: 1px solid var(--border-subtle);
+    background: rgba(15, 34, 58, 0.68);
+    padding: 5px 9px;
+    font-size: 11.5px;
+  }
+
+  .mobile-cat-chips .legend-clear-btn {
+    padding: 5px 9px;
+    font-size: 11px;
+  }
+
+  #mobile-layers-btn.has-filter {
+    border-color: rgba(56, 189, 248, 0.75);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28), 0 6px 18px rgba(0, 0, 0, 0.38);
+  }
+
+  .sheet-handle-bar {
+    touch-action: none;
+    padding: 12px 0 4px;
+  }
+
+  .compact-share-btn {
+    height: 34px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+}
+
+body.light-theme .airport-search-row {
+  background: rgba(224, 242, 254, 0.68);
+  border-color: rgba(2, 132, 199, 0.35);
+}
+
+body.light-theme .airport-search-row:hover {
+  background: rgba(186, 230, 253, 0.78);
+}
+
+body.light-theme .back-context-btn,
+body.light-theme .mobile-cat-chips .legend-filter-btn {
+  background: rgba(241, 245, 249, 0.92);
+  color: var(--text-primary);
+}
+
+/* Reduced Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+
 
 
 

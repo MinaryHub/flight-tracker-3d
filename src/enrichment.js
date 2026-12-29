@@ -87,15 +87,27 @@ export function parseHexDbRoute(routeStr) {
 }
 
 export class AircraftEnrichmentService {
-  constructor() {
+  constructor(options = {}) {
     this.cache = new Map();
+    this.hexAircraftIndex = new Map(); // cleanHex -> latest positive aircraft record
     this.airportCache = new Map();
     this.inFlight = new Map(); // cacheKey -> Promise
     this.activeLookups = 0;
     this.waitQueue = [];
     this.lastUpstreamAt = 0;
+    this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
+    this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
+    this.redisTtlSec = Number(options.redisTtlSec || 14_400); // 4 hours shared route/aircraft cache
     this.providerBackoffUntil = { adsbdb: 0, hexdb: 0, planespotters: 0 };
-    this.stats = { cacheHits: 0, dedupHits: 0, upstreamCalls: 0, droppedOverload: 0, backoffSkips: 0 };
+    this.stats = {
+      cacheHits: 0,
+      redisHits: 0,
+      redisWrites: 0,
+      dedupHits: 0,
+      upstreamCalls: 0,
+      droppedOverload: 0,
+      backoffSkips: 0
+    };
   }
 
   getStats() {
@@ -105,6 +117,7 @@ export class AircraftEnrichmentService {
       airportCacheSize: this.airportCache.size,
       activeLookups: this.activeLookups,
       queuedLookups: this.waitQueue.length,
+      redisEnabled: Boolean(this.upstashUrl && this.upstashToken),
       ...this.stats,
       backoffActive: {
         adsbdb: now < this.providerBackoffUntil.adsbdb,
@@ -161,7 +174,80 @@ export class AircraftEnrichmentService {
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey) this.cache.delete(oldestKey);
     }
-    this.cache.set(key, { value, at: Date.now(), ttlMs });
+    const now = Date.now();
+    this.cache.set(key, { value, at: now, ttlMs });
+    if (value?.ok && value.aircraft && value.icao24) {
+      const cleanHex = String(value.icao24).toUpperCase();
+      if (this.hexAircraftIndex.size >= MAX_CACHE_ENTRIES && !this.hexAircraftIndex.has(cleanHex)) {
+        const oldestHex = this.hexAircraftIndex.keys().next().value;
+        if (oldestHex) this.hexAircraftIndex.delete(oldestHex);
+      }
+      this.hexAircraftIndex.set(cleanHex, { aircraft: value.aircraft, at: now, ttlMs });
+    }
+  }
+
+  /**
+   * Zero-network-cost synchronous lookup of already-resolved route/aircraft metadata in memory.
+   */
+  peekCached(icao24, callsign = '') {
+    const cleanHex = String(icao24 || '').trim().toUpperCase();
+    if (!cleanHex) return null;
+    const cleanCall = String(callsign || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const exact = this._getCached(`${cleanHex}:${cleanCall}`);
+    if (exact && exact.ok) return exact;
+    if (cleanCall) {
+      const hexOnly = this._getCached(`${cleanHex}:`);
+      if (hexOnly && hexOnly.ok) return hexOnly;
+    }
+    const acEntry = this.hexAircraftIndex.get(cleanHex);
+    if (acEntry && Date.now() - acEntry.at <= (acEntry.ttlMs || CACHE_TTL_MS)) {
+      return { ok: true, icao24: cleanHex.toLowerCase(), aircraft: acEntry.aircraft, flightroute: null, photo: null };
+    }
+    return null;
+  }
+
+  async _readRedisCache(cacheKey) {
+    if (!this.upstashUrl || !this.upstashToken) return null;
+    const redisKey = `aeroglobe:enrich:v1:${cacheKey}`;
+    try {
+      const res = await fetch(`${this.upstashUrl.replace(/\/$/, '')}/get/${encodeURIComponent(redisKey)}`, {
+        headers: { Authorization: `Bearer ${this.upstashToken}` },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (typeof json?.result !== 'string' || json.result.length < 4) return null;
+      const parsed = JSON.parse(json.result);
+      if (parsed && typeof parsed === 'object' && parsed.ok) {
+        return parsed;
+      }
+    } catch {
+      // Redis errors are non-fatal
+    }
+    return null;
+  }
+
+  async _writeRedisCache(cacheKey, result) {
+    if (!this.upstashUrl || !this.upstashToken || !result?.ok) return false;
+    const redisKey = `aeroglobe:enrich:v1:${cacheKey}`;
+    try {
+      const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.upstashToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(['SET', redisKey, JSON.stringify(result), 'EX', this.redisTtlSec]),
+        signal: AbortSignal.timeout(1800)
+      });
+      if (res.ok) {
+        this.stats.redisWrites++;
+        return true;
+      }
+    } catch {
+      // Non-fatal
+    }
+    return false;
   }
 
   async _lookupHexDbAirport(icao) {
@@ -226,6 +312,14 @@ export class AircraftEnrichmentService {
   }
 
   async _performLookup(cleanHex, cleanCall, cacheKey) {
+    // Shared Upstash Redis check BEFORE acquiring upstream rate-limit slot
+    const redisHit = await this._readRedisCache(cacheKey);
+    if (redisHit) {
+      this.stats.redisHits++;
+      this._setCached(cacheKey, redisHit, CACHE_TTL_MS);
+      return { ...redisHit, cached: true, redisCached: true };
+    }
+
     const acquired = await this._acquireSlot();
     if (!acquired) {
       return { ok: false, rateLimited: true, icao24: cleanHex.toLowerCase(), aircraft: null, flightroute: null, photo: null };
@@ -433,6 +527,7 @@ export class AircraftEnrichmentService {
 
       if (result.ok) {
         this._setCached(cacheKey, result, CACHE_TTL_MS);
+        await this._writeRedisCache(cacheKey, result);
         return result;
       }
       if (hitBackoff) {

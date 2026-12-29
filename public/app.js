@@ -1,6 +1,6 @@
 import { Globe3D } from './globe.js';
 import { LiveBrowserAdsbClient, STATIC_AIRPORTS, probeBackendHealth, detectBackendConnection } from './flight-engine.js';
-import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon } from './aviation-meta.js';
+import { resolveAircraftCountry, decodeCallsign, classifyAircraftIcon, matchesFlightQuery, matchAirportsQuery } from './aviation-meta.js';
 import { t, getLang, setLang, applyDomTranslations, formatDurationI18n, formatAgeI18n } from './i18n.js';
 
 const DEG2RAD = Math.PI / 180;
@@ -46,6 +46,8 @@ const state = {
   estimatedCount: 0,
   rawFlights: [],
   flights: [],
+  airports: [...STATIC_AIRPORTS],
+  matchingAirports: [],
   trackHistory: new Map(),
   enrichmentCache: new Map(),
   enrichmentPending: new Set(),
@@ -53,7 +55,13 @@ const state = {
   searchQuery: '',
   selectedIcao: null,
   selectedAirport: null,
+  previousAirport: null,
+  previousFlightIcao: null,
+  routeOriginAirport: null,
+  routeDestAirport: null,
+  lastFocusBeforePanel: null,
   pendingDeepLinkFlight: (urlParams.get('flight') || '').trim().toUpperCase() || null,
+  pendingDeepLinkAirport: (urlParams.get('airport') || '').trim().toUpperCase() || null,
   followSelected: false,
   panelMode: 'none',
   lastSyncMs: performance.now(),
@@ -303,15 +311,11 @@ function hydrateFlight(f) {
   const spdKts = typeof f.speedKts === 'number' ? f.speedKts : 0;
   const vrFpm = typeof f.verticalRateFpm === 'number' ? f.verticalRateFpm : 0;
   const reg = f.registration || (icao ? icao.toUpperCase() : '---');
-  let originCountry = f.originCountry;
-  let countryFlag = f.countryFlag;
-  let countryIso = f.countryIso;
-  if (!originCountry || !countryFlag) {
-    const c = resolveAircraftCountry(icao, reg, originCountry || '');
-    originCountry = originCountry || c.nameKo;
-    countryFlag = countryFlag || c.flag;
-    countryIso = countryIso || c.iso;
-  }
+  const c = resolveAircraftCountry(icao, reg, f.originCountry || '');
+  const originCountry = f.originCountry || c.nameKo;
+  const countryNameEn = f.countryNameEn || c.nameEn;
+  const countryFlag = f.countryFlag || c.flag;
+  const countryIso = f.countryIso || c.iso;
   return {
     ...f,
     icao24: icao || f.icao24,
@@ -328,8 +332,10 @@ function hydrateFlight(f) {
     verticalRateMs: typeof f.verticalRateMs === 'number' ? f.verticalRateMs : Number((vrFpm * 0.00508).toFixed(2)),
     positionSource: f.positionSource || 'ADS-B',
     originCountry,
+    countryNameEn,
     countryFlag,
-    countryIso
+    countryIso,
+    _resolvedCountry: c
   };
 }
 
@@ -496,6 +502,13 @@ function updateCategoryFilterUI() {
   if (clearBtn) {
     clearBtn.classList.toggle('hidden', !state.categoryFilter);
   }
+  document.querySelectorAll('.mobile-clear-filter-btn').forEach((btn) => {
+    btn.classList.toggle('hidden', !state.categoryFilter);
+  });
+  const mobileLayersBtn = document.getElementById('mobile-layers-btn');
+  if (mobileLayersBtn) {
+    mobileLayersBtn.classList.toggle('has-filter', Boolean(state.categoryFilter));
+  }
 }
 
 function renderEmergencyBanner() {
@@ -532,7 +545,7 @@ function matchesAltitudeFilter(f, altFilter) {
 }
 
 function applySearchFilter() {
-  const q = state.searchQuery.trim().toLowerCase();
+  const q = state.searchQuery.trim();
   let base = state.showEstimated
     ? state.rawFlights
     : state.rawFlights.filter((f) => !f.estimated);
@@ -549,19 +562,10 @@ function applySearchFilter() {
 
   if (!q) {
     state.flights = base;
+    state.matchingAirports = [];
   } else {
-    state.flights = base.filter((f) =>
-      (f.callsign && f.callsign.toLowerCase().includes(q)) ||
-      (f.iataFlight && f.iataFlight.toLowerCase().includes(q)) ||
-      (f.airlineName && f.airlineName.toLowerCase().includes(q)) ||
-      (f.origin && f.origin.toLowerCase().includes(q)) ||
-      (f.destination && f.destination.toLowerCase().includes(q)) ||
-      (f.icao24 && f.icao24.toLowerCase().includes(q)) ||
-      (f.registration && f.registration.toLowerCase().includes(q)) ||
-      (f.aircraftType && f.aircraftType.toLowerCase().includes(q)) ||
-      (f.originCountry && f.originCountry.toLowerCase().includes(q)) ||
-      (f.squawk && f.squawk.toLowerCase().includes(q))
-    );
+    state.flights = base.filter((f) => matchesFlightQuery(f, q));
+    state.matchingAirports = matchAirportsQuery(state.airports, q, 4);
   }
   const estShown = state.flights.reduce((acc, f) => acc + (f.estimated ? 1 : 0), 0);
   const liveShown = state.flights.length - estShown;
@@ -574,9 +578,14 @@ function applySearchFilter() {
   if (state.panelMode === 'airport' && state.selectedAirport) renderAirportDetail();
 }
 
-function setPanelMode(mode) {
+function setPanelMode(mode, { restoreFocus = false } = {}) {
+  const prevMode = state.panelMode;
   state.panelMode = mode;
   const mobileListBtn = document.getElementById('mobile-list-btn');
+  if (sidePanelEl) {
+    sidePanelEl.style.transform = '';
+    sidePanelEl.style.transition = '';
+  }
   if (mode === 'none') {
     document.body.classList.remove('sheet-open');
     sidePanelEl.classList.add('hidden');
@@ -584,7 +593,24 @@ function setPanelMode(mode) {
     detailViewEl.classList.add('hidden');
     if (airportViewEl) airportViewEl.classList.add('hidden');
     if (mobileListBtn) mobileListBtn.classList.remove('active');
+    if (restoreFocus && state.lastFocusBeforePanel && typeof state.lastFocusBeforePanel.focus === 'function') {
+      const target = state.lastFocusBeforePanel;
+      state.lastFocusBeforePanel = null;
+      if (target.isConnected && target !== document.body && target.offsetParent !== null) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors
+        }
+      }
+    }
     return;
+  }
+  if (prevMode === 'none') {
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== canvas) {
+      state.lastFocusBeforePanel = active;
+    }
   }
   document.body.classList.add('sheet-open');
   sidePanelEl.classList.remove('hidden');
@@ -658,7 +684,41 @@ function startSelectedTracker(icao24) {
   }, jitterMs);
 }
 
-function selectFlight(icao24, fly = true) {
+function resolveAirportRecord(endpoint, codeFallback = '') {
+  const candidates = [
+    endpoint?.iata,
+    endpoint?.icao,
+    codeFallback
+  ]
+    .map((c) => String(c || '').trim().toUpperCase())
+    .filter((c) => /^[A-Z0-9]{3,4}$/.test(c));
+
+  for (const code of candidates) {
+    const known = state.airports.find(
+      (a) => String(a.iata || '').toUpperCase() === code || String(a.icao || '').toUpperCase() === code
+    );
+    if (known) return known;
+  }
+
+  if (endpoint && typeof endpoint.lat === 'number' && typeof endpoint.lon === 'number') {
+    const primaryCode = candidates[0] || '---';
+    const icaoCode = candidates.find((c) => c.length === 4) || endpoint.icao || primaryCode;
+    return {
+      iata: endpoint.iata || primaryCode,
+      icao: icaoCode,
+      name: endpoint.name || endpoint.city || primaryCode,
+      en: endpoint.name || endpoint.city || primaryCode,
+      city: endpoint.city || null,
+      lat: endpoint.lat,
+      lon: endpoint.lon
+    };
+  }
+  return null;
+}
+
+function selectFlight(icao24, fly = true, { fromAirport = null } = {}) {
+  state.previousAirport = fromAirport || null;
+  state.previousFlightIcao = null;
   state.selectedAirport = null;
   globe.selectedAirportIata = null;
   state.selectedIcao = icao24;
@@ -699,14 +759,17 @@ async function fetchAirportMetarClient(airport) {
   }
 }
 
-function selectAirport(airport, fly = true) {
+function selectAirport(airport, fly = true, { fromFlightIcao = null } = {}) {
+  if (!airport) return;
+  state.previousFlightIcao = fromFlightIcao || null;
+  state.previousAirport = null;
   state.selectedIcao = null;
   state.followSelected = false;
   stopSelectedTracker();
   globe.setSelectedFlight(null, false);
   globe.selectedAirportIata = airport.iata;
   state.selectedAirport = airport;
-  if (fly) {
+  if (fly && typeof airport.lat === 'number' && typeof airport.lon === 'number') {
     globe.flyTo(airport.lat, airport.lon, Math.max(globe.targetZoom, 3.2));
   }
   setPanelMode('airport');
@@ -716,9 +779,23 @@ function selectAirport(airport, fly = true) {
 function renderAirportDetail() {
   const apt = state.selectedAirport;
   if (!apt || !airportViewEl) return;
+
+  const backFlightBtn = document.getElementById('back-to-flight-btn');
+  if (backFlightBtn) {
+    const prevFlight = state.previousFlightIcao
+      ? state.rawFlights.find((item) => item.icao24 === state.previousFlightIcao)
+      : null;
+    if (prevFlight) {
+      backFlightBtn.textContent = t('backToFlight', { callsign: prevFlight.iataFlight || prevFlight.callsign || prevFlight.icao24.toUpperCase() });
+      backFlightBtn.classList.remove('hidden');
+    } else {
+      backFlightBtn.classList.add('hidden');
+    }
+  }
+
   document.getElementById('airport-code').textContent = apt.iata || '---';
   document.getElementById('airport-icao').textContent = apt.icao || '----';
-  document.getElementById('airport-name').textContent = `${locAirportName(apt)}${apt.city ? ` · ${apt.city}` : ''}`;
+  document.getElementById('airport-name').textContent = `${locAirportName(apt)}${apt.city && apt.city !== locAirportName(apt) ? ` · ${apt.city}` : ''}`;
 
   const code = (apt.icao || apt.iata || '').toUpperCase();
   const mState = state.metarCache.get(code);
@@ -828,7 +905,7 @@ function renderAirportDetail() {
 
   listEl.querySelectorAll('.flight-row').forEach((row) => {
     row.addEventListener('click', () => {
-      selectFlight(row.dataset.icao, true);
+      selectFlight(row.dataset.icao, true, { fromAirport: apt });
     });
   });
 }
@@ -1049,17 +1126,46 @@ function renderFlightList() {
     return da - db;
   });
   const topFlights = sorted.slice(0, 150);
-  if (state.flights.length === 0) {
+  const matchedAirports = state.searchQuery.trim() ? state.matchingAirports : [];
+
+  if (state.flights.length === 0 && matchedAirports.length === 0) {
     listSubtitleEl.textContent = t('listEmptySub');
     listContainerEl.innerHTML = `<p class="panel-subtitle">${escapeHtml(t('listEmptyBody'))}</p>`;
     return;
   }
 
-  listSubtitleEl.textContent = state.searchQuery
-    ? t('listSearchSummary', { total: formatNumber(state.flights.length), shown: topFlights.length })
-    : t('listLiveSummary', { total: formatNumber(state.flights.length), shown: topFlights.length });
+  if (matchedAirports.length > 0 && state.flights.length > 0) {
+    listSubtitleEl.textContent = t('listAirportAndFlightsSummary', {
+      airports: matchedAirports.length,
+      shown: topFlights.length,
+      total: formatNumber(state.flights.length)
+    });
+  } else if (matchedAirports.length > 0) {
+    listSubtitleEl.textContent = t('listAirportsOnlySummary', { airports: matchedAirports.length });
+  } else {
+    listSubtitleEl.textContent = state.searchQuery
+      ? t('listSearchSummary', { total: formatNumber(state.flights.length), shown: topFlights.length })
+      : t('listLiveSummary', { total: formatNumber(state.flights.length), shown: topFlights.length });
+  }
 
-  listContainerEl.innerHTML = topFlights
+  const airportRowsHtml = matchedAirports
+    .map((apt) => {
+      const codePair = apt.icao && apt.icao !== apt.iata ? `${apt.iata} · ${apt.icao}` : apt.iata;
+      const locName = locAirportName(apt);
+      const subStr = apt.city && apt.city !== locName ? `${locName} · ${apt.city}` : locName;
+      return `
+        <button type="button" class="airport-search-row" data-apt-iata="${escapeHtml(apt.iata)}">
+          <div class="flight-row-main">
+            <span class="flight-row-callsign"><span class="airport-badge">${escapeHtml(t('airportSearchBadge'))}</span>${escapeHtml(codePair)}</span>
+            <span class="flight-row-sub">${escapeHtml(subStr)}</span>
+          </div>
+          <span class="airport-board-action">${escapeHtml(t('airportBoardAction'))}</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  const flightRowsHtml = topFlights
     .map((f) => {
       const selectedClass = f.icao24 === state.selectedIcao ? ' selected' : '';
       const country = resolveAircraftCountry(f.icao24, f.registration, f.originCountry);
@@ -1089,6 +1195,16 @@ function renderFlightList() {
       `;
     })
     .join('');
+
+  listContainerEl.innerHTML = airportRowsHtml + flightRowsHtml;
+
+  listContainerEl.querySelectorAll('.airport-search-row').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.aptIata;
+      const apt = state.airports.find((a) => a.iata === code);
+      if (apt) selectAirport(apt, true);
+    });
+  });
 
   listContainerEl.querySelectorAll('.flight-row').forEach((btn) => {
     btn.addEventListener('click', () => selectFlight(btn.dataset.icao, true));
@@ -1138,6 +1254,16 @@ function renderFlightDetail() {
   const f = state.rawFlights.find((item) => item.icao24 === state.selectedIcao);
   if (!f) return;
 
+  const backAptBtn = document.getElementById('back-to-airport-btn');
+  if (backAptBtn) {
+    if (state.previousAirport) {
+      backAptBtn.textContent = t('backToAirport', { code: state.previousAirport.iata || state.previousAirport.icao });
+      backAptBtn.classList.remove('hidden');
+    } else {
+      backAptBtn.classList.add('hidden');
+    }
+  }
+
   const enriched = state.enrichmentCache.get(f.icao24);
   const isPending = state.enrichmentPending.has(f.icao24);
   const acInfo = enriched?.aircraft;
@@ -1173,24 +1299,36 @@ function renderFlightDetail() {
   phaseEl.textContent = phase.label;
   phaseEl.className = `phase-tag${phase.cls ? ' ' + phase.cls : ''}`;
 
-  // Real Origin -> Destination Route Card (always visible)
+  // Real Origin -> Destination Route Card (always visible, clickable endpoints)
   const routeCardEl = document.getElementById('detail-route-card');
-  const effectiveOrigin = routeInfo?.origin || (f.origin && f.originCoords ? { iata: f.origin, city: t('routeOriginFallback'), lat: f.originCoords[0], lon: f.originCoords[1] } : null);
-  const effectiveDest = routeInfo?.destination || (f.destination && f.destCoords ? { iata: f.destination, city: t('routeDestFallback'), lat: f.destCoords[0], lon: f.destCoords[1] } : null);
+  const originBtnEl = document.getElementById('detail-origin-btn');
+  const destBtnEl = document.getElementById('detail-dest-btn');
+  const effectiveOrigin = routeInfo?.origin || (f.origin && f.originCoords ? { iata: f.origin, city: t('routeOriginFallback'), lat: f.originCoords[0], lon: f.originCoords[1] } : (f.origin ? { iata: f.origin } : null));
+  const effectiveDest = routeInfo?.destination || (f.destination && f.destCoords ? { iata: f.destination, city: t('routeDestFallback'), lat: f.destCoords[0], lon: f.destCoords[1] } : (f.destination ? { iata: f.destination } : null));
+
+  state.routeOriginAirport = effectiveOrigin ? resolveAirportRecord(effectiveOrigin, f.origin) : null;
+  state.routeDestAirport = effectiveDest ? resolveAirportRecord(effectiveDest, f.destination) : null;
+  if (originBtnEl) originBtnEl.disabled = !state.routeOriginAirport;
+  if (destBtnEl) destBtnEl.disabled = !state.routeDestAirport;
 
   if (effectiveOrigin && effectiveDest) {
     const o = effectiveOrigin;
     const d = effectiveDest;
     routeCardEl.classList.remove('unavailable');
     document.getElementById('detail-origin-iata').textContent = o.iata || o.icao || '---';
-    document.getElementById('detail-origin-city').textContent = o.city || o.name || t('routeOriginFallback');
+    document.getElementById('detail-origin-city').textContent = o.city || o.name || (state.routeOriginAirport ? locAirportName(state.routeOriginAirport) : t('routeOriginFallback'));
     document.getElementById('detail-dest-iata').textContent = d.iata || d.icao || '---';
-    document.getElementById('detail-dest-city').textContent = d.city || d.name || t('routeDestFallback');
+    document.getElementById('detail-dest-city').textContent = d.city || d.name || (state.routeDestAirport ? locAirportName(state.routeDestAirport) : t('routeDestFallback'));
 
-    if (typeof o.lat === 'number' && typeof d.lat === 'number') {
-      const totalKm = Math.max(1, haversineKm(o.lat, o.lon, d.lat, d.lon));
-      const flownKm = haversineKm(o.lat, o.lon, f.lat, f.lon);
-      const remainKm = Math.round(haversineKm(f.lat, f.lon, d.lat, d.lon));
+    const oLat = typeof o.lat === 'number' ? o.lat : state.routeOriginAirport?.lat;
+    const oLon = typeof o.lon === 'number' ? o.lon : state.routeOriginAirport?.lon;
+    const dLat = typeof d.lat === 'number' ? d.lat : state.routeDestAirport?.lat;
+    const dLon = typeof d.lon === 'number' ? d.lon : state.routeDestAirport?.lon;
+
+    if (typeof oLat === 'number' && typeof dLat === 'number') {
+      const totalKm = Math.max(1, haversineKm(oLat, oLon, dLat, dLon));
+      const flownKm = haversineKm(oLat, oLon, f.lat, f.lon);
+      const remainKm = Math.round(haversineKm(f.lat, f.lon, dLat, dLon));
       const pct = Math.max(2, Math.min(98, Math.round((flownKm / (flownKm + remainKm || totalKm)) * 100)));
       const etaMin = f.speedKmh > 120 ? Math.round((remainKm / f.speedKmh) * 60) : 0;
       document.getElementById('detail-route-progress').style.width = `${pct}%`;
@@ -1724,18 +1862,53 @@ async function detectBackend() {
   return result.available;
 }
 
+function tryResolvePendingAirportDeepLink() {
+  if (!state.pendingDeepLinkAirport) return false;
+  const target = state.pendingDeepLinkAirport;
+  const found = state.airports.find(
+    (a) => String(a.iata || '').toUpperCase() === target || String(a.icao || '').toUpperCase() === target
+  );
+  if (found) {
+    state.pendingDeepLinkAirport = null;
+    const hasCustomView = urlParams.has('lat') && urlParams.has('lon');
+    selectAirport(found, !hasCustomView);
+    return true;
+  }
+  return false;
+}
+
 async function loadAirports() {
   if (state.backendAvailable) {
     try {
       const res = await fetch(apiUrl('/api/airports'));
       const data = await res.json();
-      globe.setAirports(data.airports || STATIC_AIRPORTS);
+      state.airports = data.airports || STATIC_AIRPORTS;
+      globe.setAirports(state.airports);
+      tryResolvePendingAirportDeepLink();
+      if (state.searchQuery.trim()) applySearchFilter();
       return;
     } catch {
       // Fallback to static airport reference coordinates
     }
   }
-  globe.setAirports(STATIC_AIRPORTS);
+  state.airports = [...STATIC_AIRPORTS];
+  globe.setAirports(state.airports);
+  tryResolvePendingAirportDeepLink();
+}
+
+function dismissActivePanel(restoreFocus = true) {
+  if (state.panelMode === 'detail') {
+    state.selectedIcao = null;
+    state.followSelected = false;
+    stopSelectedTracker();
+    globe.setSelectedFlight(null, false);
+  } else if (state.panelMode === 'airport') {
+    state.selectedAirport = null;
+    globe.selectedAirportIata = null;
+  }
+  state.previousAirport = null;
+  state.previousFlightIcao = null;
+  setPanelMode('none', { restoreFocus });
 }
 
 function bindUI() {
@@ -1770,8 +1943,32 @@ function bindUI() {
     }
   });
 
+  searchInputEl.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const q = state.searchQuery.trim().toUpperCase();
+    if (!q) return;
+    e.preventDefault();
+    const exactApt = state.matchingAirports.find(
+      (a) => String(a.iata || '').toUpperCase() === q || String(a.icao || '').toUpperCase() === q
+    );
+    if (exactApt || (state.matchingAirports.length > 0 && state.flights.length === 0)) {
+      selectAirport(exactApt || state.matchingAirports[0], true);
+      if (window.innerWidth <= 780) searchInputEl.blur();
+      return;
+    }
+    if (state.flights.length > 0) {
+      const exactFlight = state.flights.find(
+        (f) => String(f.callsign || '').toUpperCase() === q ||
+               String(f.iataFlight || '').toUpperCase() === q ||
+               String(f.icao24 || '').toUpperCase() === q
+      );
+      selectFlight((exactFlight || state.flights[0]).icao24, true);
+      if (window.innerWidth <= 780) searchInputEl.blur();
+    }
+  });
+
   toggleListBtn.addEventListener('click', () => {
-    setPanelMode(state.panelMode === 'list' ? 'none' : 'list');
+    setPanelMode(state.panelMode === 'list' ? 'none' : 'list', { restoreFocus: state.panelMode === 'list' });
   });
 
   const hudTopEl = document.getElementById('hud-top');
@@ -1795,7 +1992,7 @@ function bindUI() {
 
   if (mobileListBtn) {
     mobileListBtn.addEventListener('click', () => {
-      setPanelMode(state.panelMode === 'list' ? 'none' : 'list');
+      setPanelMode(state.panelMode === 'list' ? 'none' : 'list', { restoreFocus: state.panelMode === 'list' });
     });
   }
 
@@ -1818,36 +2015,102 @@ function bindUI() {
     });
   }
 
-  if (sheetHandleEl) {
-    sheetHandleEl.addEventListener('click', () => {
-      if (state.panelMode === 'detail') {
-        state.selectedIcao = null;
-        state.followSelected = false;
-        stopSelectedTracker();
-        globe.setSelectedFlight(null);
+  if (sheetHandleEl && sidePanelEl) {
+    let sheetDrag = null;
+    sheetHandleEl.addEventListener('pointerdown', (e) => {
+      if (window.innerWidth > 780) return;
+      sheetDrag = {
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startMs: performance.now(),
+        deltaY: 0
+      };
+      sidePanelEl.style.transition = 'none';
+      try {
+        sheetHandleEl.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture errors
       }
-      setPanelMode('none');
+    });
+
+    sheetHandleEl.addEventListener('pointermove', (e) => {
+      if (!sheetDrag || e.pointerId !== sheetDrag.pointerId) return;
+      const dy = Math.max(0, e.clientY - sheetDrag.startY);
+      sheetDrag.deltaY = dy;
+      sidePanelEl.style.transform = dy > 0 ? `translateY(${dy.toFixed(1)}px)` : '';
+    });
+
+    const endSheetDrag = (e, cancelled = false) => {
+      if (!sheetDrag || e.pointerId !== sheetDrag.pointerId) return;
+      const { deltaY, startMs } = sheetDrag;
+      sheetDrag = null;
+      try {
+        sheetHandleEl.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore
+      }
+      const elapsedMs = Math.max(1, performance.now() - startMs);
+      const velocity = deltaY / elapsedMs;
+      if (!cancelled && (deltaY > 68 || (deltaY > 24 && velocity > 0.45))) {
+        dismissActivePanel(false);
+        return;
+      }
+      sidePanelEl.style.transition = 'transform 0.18s ease';
+      sidePanelEl.style.transform = '';
+    };
+
+    sheetHandleEl.addEventListener('pointerup', (e) => endSheetDrag(e, false));
+    sheetHandleEl.addEventListener('pointercancel', (e) => endSheetDrag(e, true));
+
+    sheetHandleEl.addEventListener('click', () => {
+      dismissActivePanel(false);
     });
   }
 
-  document.getElementById('close-list-btn').addEventListener('click', () => setPanelMode('none'));
-  document.getElementById('close-detail-btn').addEventListener('click', () => {
-    state.selectedIcao = null;
-    state.followSelected = false;
-    stopSelectedTracker();
-    globe.setSelectedFlight(null);
-    setPanelMode('none');
-  });
+  document.getElementById('close-list-btn').addEventListener('click', () => dismissActivePanel(true));
+  document.getElementById('close-detail-btn').addEventListener('click', () => dismissActivePanel(true));
   const closeAirportBtn = document.getElementById('close-airport-btn');
   if (closeAirportBtn) {
-    closeAirportBtn.addEventListener('click', () => {
-      state.selectedAirport = null;
-      globe.selectedAirportIata = null;
-      setPanelMode('none');
+    closeAirportBtn.addEventListener('click', () => dismissActivePanel(true));
+  }
+
+  const originJumpBtn = document.getElementById('detail-origin-btn');
+  if (originJumpBtn) {
+    originJumpBtn.addEventListener('click', () => {
+      if (state.routeOriginAirport) {
+        selectAirport(state.routeOriginAirport, true, { fromFlightIcao: state.selectedIcao });
+      }
     });
   }
 
-  // Interactive one-click aircraft category / purpose filters on bottom-right legend
+  const destJumpBtn = document.getElementById('detail-dest-btn');
+  if (destJumpBtn) {
+    destJumpBtn.addEventListener('click', () => {
+      if (state.routeDestAirport) {
+        selectAirport(state.routeDestAirport, true, { fromFlightIcao: state.selectedIcao });
+      }
+    });
+  }
+
+  const backToAptBtn = document.getElementById('back-to-airport-btn');
+  if (backToAptBtn) {
+    backToAptBtn.addEventListener('click', () => {
+      if (state.previousAirport) {
+        selectAirport(state.previousAirport, false);
+      }
+    });
+  }
+
+  const backToFlightBtn = document.getElementById('back-to-flight-btn');
+  if (backToFlightBtn) {
+    backToFlightBtn.addEventListener('click', () => {
+      if (state.previousFlightIcao) {
+        selectFlight(state.previousFlightIcao, false);
+      }
+    });
+  }
+
+  // Interactive one-click aircraft category / purpose filters on bottom-right legend & mobile drawer
   document.querySelectorAll('.legend-filter-btn[data-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const next = btn.dataset.filter;
@@ -1863,14 +2126,18 @@ function bindUI() {
     });
   });
 
+  const clearAllCategoryFilter = () => {
+    state.categoryFilter = null;
+    updateCategoryFilterUI();
+    applySearchFilter();
+  };
   const clearFilterBtn = document.getElementById('clear-filter-btn');
   if (clearFilterBtn) {
-    clearFilterBtn.addEventListener('click', () => {
-      state.categoryFilter = null;
-      updateCategoryFilterUI();
-      applySearchFilter();
-    });
+    clearFilterBtn.addEventListener('click', clearAllCategoryFilter);
   }
+  document.querySelectorAll('.mobile-clear-filter-btn').forEach((btn) => {
+    btn.addEventListener('click', clearAllCategoryFilter);
+  });
   updateCategoryFilterUI();
 
   // Region camera presets — only fetch immediately if local area lacks coverage
@@ -2043,13 +2310,7 @@ function bindUI() {
       if (isTyping && e.target === searchInputEl) {
         searchInputEl.blur();
       }
-      state.selectedIcao = null;
-      state.selectedAirport = null;
-      state.followSelected = false;
-      stopSelectedTracker();
-      globe.setSelectedFlight(null, false);
-      globe.selectedAirportIata = null;
-      setPanelMode('none');
+      dismissActivePanel(true);
       return;
     }
     if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2077,43 +2338,62 @@ function bindUI() {
     }
   });
 
-  if (shareBtn) {
-    shareBtn.addEventListener('click', async () => {
-      const f = state.rawFlights.find((item) => item.icao24 === state.selectedIcao);
-      const shareParams = new URLSearchParams();
-      if (f) {
-        shareParams.set('flight', f.callsign || f.icao24);
-        shareParams.set('lat', Number(f.lat).toFixed(2));
-        shareParams.set('lon', Number(f.lon).toFixed(2));
-      } else {
-        shareParams.set('lat', Number(globe.targetLat).toFixed(2));
-        shareParams.set('lon', Number(globe.targetLon).toFixed(2));
-      }
+  async function copyShareLink({ flight = null, airport = null } = {}, btnEl = shareBtn) {
+    const shareParams = new URLSearchParams();
+    if (flight) {
+      shareParams.set('flight', flight.callsign || flight.icao24);
+      shareParams.set('lat', Number(flight.lat).toFixed(2));
+      shareParams.set('lon', Number(flight.lon).toFixed(2));
       shareParams.set('zoom', Number(Math.max(globe.targetZoom, 2.4)).toFixed(2));
-      if (state.categoryFilter) shareParams.set('filter', state.categoryFilter);
-      if (getLang() === 'ko') shareParams.set('lang', 'ko');
-      if (state.isLight) shareParams.set('theme', 'light');
-      const shareUrl = `${window.location.origin}${window.location.pathname}?${shareParams.toString()}`;
+    } else if (airport) {
+      shareParams.set('airport', airport.iata || airport.icao);
+      if (typeof airport.lat === 'number' && typeof airport.lon === 'number') {
+        shareParams.set('lat', Number(airport.lat).toFixed(2));
+        shareParams.set('lon', Number(airport.lon).toFixed(2));
+      }
+      shareParams.set('zoom', Number(Math.max(globe.targetZoom, 3.2)).toFixed(2));
+    } else {
+      shareParams.set('lat', Number(globe.targetLat).toFixed(2));
+      shareParams.set('lon', Number(globe.targetLon).toFixed(2));
+      shareParams.set('zoom', Number(Math.max(globe.targetZoom, 2.4)).toFixed(2));
+    }
+    if (state.categoryFilter) shareParams.set('filter', state.categoryFilter);
+    if (getLang() === 'ko') shareParams.set('lang', 'ko');
+    if (state.isLight) shareParams.set('theme', 'light');
+    const shareUrl = `${window.location.origin}${window.location.pathname}?${shareParams.toString()}`;
+    try {
+      window.history.replaceState(null, '', `?${shareParams.toString()}`);
+    } catch {
+      // Ignore history restrictions
+    }
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
-        window.history.replaceState(null, '', `?${shareParams.toString()}`);
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
       } catch {
-        // Ignore history restrictions
+        copied = false;
       }
-      let copied = false;
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        try {
-          await navigator.clipboard.writeText(shareUrl);
-          copied = true;
-        } catch {
-          copied = false;
-        }
-      }
-      if (copied) {
-        shareBtn.textContent = t('shareCopied');
-        setTimeout(() => { shareBtn.textContent = t('shareBtn'); }, 2000);
-      } else {
-        window.prompt(t('sharePrompt'), shareUrl);
-      }
+    }
+    if (copied && btnEl) {
+      btnEl.textContent = t('shareCopied');
+      setTimeout(() => { btnEl.textContent = t('shareBtn'); }, 2000);
+    } else {
+      window.prompt(t('sharePrompt'), shareUrl);
+    }
+  }
+
+  if (shareBtn) {
+    shareBtn.addEventListener('click', () => {
+      const f = state.rawFlights.find((item) => item.icao24 === state.selectedIcao) || null;
+      copyShareLink({ flight: f }, shareBtn);
+    });
+  }
+
+  const shareAirportBtn = document.getElementById('share-airport-btn');
+  if (shareAirportBtn) {
+    shareAirportBtn.addEventListener('click', () => {
+      copyShareLink({ airport: state.selectedAirport }, shareAirportBtn);
     });
   }
 
@@ -2190,6 +2470,7 @@ async function init() {
   // Instant first paint: static airports + dead-reckoned recent snapshot (0ms wait)
   globe.setAirports(STATIC_AIRPORTS);
   restoreClientSnapshot();
+  tryResolvePendingAirportDeepLink();
 
   // Register lightweight PWA Service Worker for static assets & world-geo.json caching
   if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
