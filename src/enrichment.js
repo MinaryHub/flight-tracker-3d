@@ -5,10 +5,10 @@ const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/knoxxr/flight-tracker-3
 
 const CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes positive cache
 const NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes negative cache
-const MAX_CACHE_ENTRIES = 3000;
-const MAX_CONCURRENT_LOOKUPS = 2;
-const MIN_LOOKUP_SPACING_MS = 350;
-const MAX_PENDING_QUEUE = 24;
+const MAX_CACHE_ENTRIES = 10000;
+const MAX_CONCURRENT_LOOKUPS = 4;
+const MIN_LOOKUP_SPACING_MS = 220;
+const MAX_PENDING_QUEUE = 80;
 
 /**
  * Normalize an adsbdb.com /v0/aircraft/{hex}?callsign={callsign} response into a clean enrichment object.

@@ -10,7 +10,7 @@ export const I18N_DICTIONARY = {
 
     // Top HUD
     modeGlobal: 'Global',
-    modeGlobalTitle: 'Global live ADS-B coverage across 103 hubs',
+    modeGlobalTitle: 'Global live ADS-B coverage across 155 hubs & global fleet feeds',
     modeLocal: 'Nearby',
     modeLocalTitle: 'Live ADS-B within 250 NM of current camera center',
     refreshTitle: 'Refresh live ADS-B now',
@@ -252,7 +252,7 @@ export const I18N_DICTIONARY = {
 
     // Top HUD
     modeGlobal: '전세계',
-    modeGlobalTitle: '전 세계 103개 허브 실시간 ADS-B 통합 수신',
+    modeGlobalTitle: '전 세계 155개 허브 및 글로벌 기종 통합 수신',
     modeLocal: '주변',
     modeLocalTitle: '현재 화면 중심 반경 250NM 실시간 ADS-B',
     refreshTitle: '실시간 ADS-B 즉시 새로고침',

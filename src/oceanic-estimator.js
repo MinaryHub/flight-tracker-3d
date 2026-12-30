@@ -6,6 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { WORLD_POLYGONS } from '../public/world-data.js';
 
 const DEG2RAD = Math.PI / 180;
@@ -186,8 +187,8 @@ const MAX_ROUTE_ESTIMATE_MS = 10 * 60 * 60 * 1000; // Up to 10 hours for ultra-l
 const MAX_OCEANIC_HEADING_ESTIMATE_MS = 8 * 60 * 60 * 1000; // Up to 8h for verified open-ocean cruise when route DB lacks entry
 const MAX_HEADING_ESTIMATE_MS = 50 * 60 * 1000; // Conservative 50 min cap over landmass when route is unknown
 const MIN_SILENCE_FOR_ESTIMATE_MS = 35 * 1000; // Wait 35s after leaving live set before estimating
-const MAX_STORED_ANCHORS = 8000;
-const MAX_PERSISTED_ANCHORS = 4000;
+const MAX_STORED_ANCHORS = 16000;
+const MAX_PERSISTED_ANCHORS = 10000;
 const TERRESTRIAL_COVERAGE_RADIUS_KM = 370; // ~200 NM mainland ADS-B receiver radius
 const OCEANIC_GATEWAY_MASK_RADIUS_KM = 150; // ~80 NM island/coastal oceanic gateway receiver radius
 const UPSTASH_KEY = 'aeroglobe:oceanic_anchors:v1';
@@ -333,7 +334,10 @@ export class OceanicEstimator {
         if (res.ok) {
           const json = await res.json();
           if (typeof json?.result === 'string' && json.result.length > 2) {
-            const parsed = JSON.parse(json.result);
+            const rawJson = json.result.startsWith('gz:')
+              ? zlib.gunzipSync(Buffer.from(json.result.slice(3), 'base64')).toString('utf8')
+              : json.result;
+            const parsed = JSON.parse(rawJson);
             const n = this.importState(parsed);
             if (n > 0) return n;
           }
@@ -386,12 +390,11 @@ export class OceanicEstimator {
           }
           return { ...item, flight: cf };
         });
-        let redisPayload = { ...payload, entries: compactEntries };
-        let serializedRedis = JSON.stringify(redisPayload);
-        if (serializedRedis.length > 850_000) {
-          const target = Math.max(400, Math.floor((compactEntries.length * 800_000) / serializedRedis.length));
-          redisPayload = { ...redisPayload, entries: compactEntries.slice(0, target) };
-          serializedRedis = JSON.stringify(redisPayload);
+        const encodeGz = (list) => `gz:${zlib.gzipSync(Buffer.from(JSON.stringify({ ...payload, entries: list }), 'utf8'), { level: 6 }).toString('base64')}`;
+        let redisValue = encodeGz(compactEntries);
+        if (redisValue.length > 880_000) {
+          const target = Math.max(400, Math.floor((compactEntries.length * 800_000) / redisValue.length));
+          redisValue = encodeGz(compactEntries.slice(0, target));
         }
         const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
           method: 'POST',
@@ -399,7 +402,7 @@ export class OceanicEstimator {
             Authorization: `Bearer ${this.upstashToken}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify(['SET', UPSTASH_KEY, serializedRedis, 'EX', 36000]),
+          body: JSON.stringify(['SET', UPSTASH_KEY, redisValue, 'EX', 36000]),
           signal: AbortSignal.timeout(5000)
         });
         if (res.ok) saved = true;
@@ -517,14 +520,14 @@ export class OceanicEstimator {
 
         // Priority 1: Already over ocean/sea or received via oceanic/satellite gateway
         const currentlyOverOcean = Boolean(f.oceanicContact) || isOverOpenOcean(f.lat, f.lon);
-        if (currentlyOverOcean && this.lookupQueue.length < 180) {
+        if (currentlyOverOcean && this.lookupQueue.length < 420) {
           this._enqueueRouteLookup(f.icao24, f.callsign, true);
           continue;
         }
 
         // Priority 2: Coastal-exit trajectory — any airliner/jet (including OpenSky 'ADS-B' & narrowbodies)
         // whose 300km (~22 min) forward vector points over open ocean
-        if (altFt >= 18000 && spdKts >= 250 && this.lookupQueue.length < 140) {
+        if (altFt >= 18000 && spdKts >= 250 && this.lookupQueue.length < 340) {
           const ahead = advanceByHeading(f.lat, f.lon, f.heading || 0, 300);
           if (isOverOpenOcean(ahead.lat, ahead.lon)) {
             this._enqueueRouteLookup(f.icao24, f.callsign, false);
@@ -532,11 +535,10 @@ export class OceanicEstimator {
           }
         }
 
-        // Priority 3: High-altitude long-haul aircraft anywhere when queue is light
-        if (this.lookupQueue.length < 40 &&
-          altFt >= 29000 &&
-          spdKts >= 370 &&
-          LONG_HAUL_TYPES.has(String(f.aircraftType || '').toUpperCase())) {
+        // Priority 3: High-altitude commercial jets anywhere (covers inland deserts, Siberia, Amazon, Tibet blind spots)
+        if (this.lookupQueue.length < 200 &&
+          altFt >= 27000 &&
+          spdKts >= 350) {
           this._enqueueRouteLookup(f.icao24, f.callsign, false);
         }
       }
@@ -556,7 +558,7 @@ export class OceanicEstimator {
     if (this._tryResolveFromMemoryCache(entry, icao24, cleanCall)) return;
 
     if (this.lookupQueuedSet.has(icao24)) return;
-    if (this.lookupQueue.length >= 240) return;
+    if (this.lookupQueue.length >= 500) return;
 
     entry.routeState = 'pending';
     this.lookupQueuedSet.add(icao24);
@@ -609,17 +611,17 @@ export class OceanicEstimator {
   }
 
   /**
-   * Resolve up to `limit` queued oceanic routes synchronously within a serverless invocation.
-   * Uses bounded concurrency of 2 and leverages shared Upstash Redis 4h route cache.
+   * Resolve up to `limit` queued oceanic/blind-spot routes synchronously within a serverless invocation.
+   * Uses bounded concurrency of 4 and leverages shared Upstash Redis 4h route cache.
    */
-  async flushLookupsBatch(limit = 5) {
+  async flushLookupsBatch(limit = 10) {
     if (!this.enrichmentService || this.lookupQueue.length === 0) return 0;
-    const maxItems = Math.max(0, Math.min(16, Number(limit) || 0));
+    const maxItems = Math.max(0, Math.min(32, Number(limit) || 0));
     if (maxItems === 0) return 0;
 
     let processed = 0;
     while (processed < maxItems && this.lookupQueue.length > 0) {
-      const batchSize = Math.min(2, maxItems - processed, this.lookupQueue.length);
+      const batchSize = Math.min(4, maxItems - processed, this.lookupQueue.length);
       const batch = [];
       for (let i = 0; i < batchSize; i++) {
         const item = this.lookupQueue.shift();

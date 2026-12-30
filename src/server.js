@@ -54,6 +54,43 @@ function clientAcceptsGzip(req) {
   return /\bgzip\b/i.test(enc);
 }
 
+async function readRequestJsonBody(req, maxBytes = 5 * 1024 * 1024, maxInflatedBytes = 12 * 1024 * 1024) {
+  let rawBuf;
+  if (Buffer.isBuffer(req.body)) {
+    rawBuf = req.body;
+  } else if (typeof req.body === 'string') {
+    rawBuf = Buffer.from(req.body, 'utf8');
+  } else if (req.body && typeof req.body === 'object') {
+    return req.body;
+  } else if (typeof req.on === 'function') {
+    const chunks = [];
+    let total = 0;
+    rawBuf = await new Promise((resolve, reject) => {
+      req.on('data', (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) {
+          reject(new Error('Request body too large'));
+          return;
+        }
+        chunks.push(buf);
+      });
+      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('error', reject);
+    });
+  } else {
+    return null;
+  }
+  if (!rawBuf || rawBuf.length === 0) return null;
+  if (rawBuf.length > maxBytes) throw new Error('Request body too large');
+  const enc = String(req.headers?.['content-encoding'] || '').toLowerCase();
+  const decodedBuf = enc.includes('gzip')
+    ? zlib.gunzipSync(rawBuf, { maxOutputLength: maxInflatedBytes })
+    : rawBuf;
+  if (decodedBuf.length > maxInflatedBytes) throw new Error('Decoded body too large');
+  return JSON.parse(decodedBuf.toString('utf8'));
+}
+
 function getClientIp(req) {
   const xff = req?.headers?.['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
@@ -458,7 +495,7 @@ export function createRequestHandler(options = {}) {
           : (typeof adsbClient.getActiveCoverageHubs === 'function'
             ? adsbClient.getActiveCoverageHubs()
             : null);
-        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs, { maxHeadingEstimates: 800 });
+        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs, { maxHeadingEstimates: 2500 });
         estimatedCount = estimated.length;
         if (estimatedCount > 0) {
           combinedFlights = [...result.flights, ...estimated];
@@ -479,7 +516,7 @@ export function createRequestHandler(options = {}) {
           if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
             Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
             oceanicEstimator.lastBackgroundLookupMs = Date.now();
-            await oceanicEstimator.flushLookupsBatch(5).catch(() => {});
+            await oceanicEstimator.flushLookupsBatch(10).catch(() => {});
           }
           await persistServerlessState(false);
         };
@@ -598,15 +635,22 @@ export function createRequestHandler(options = {}) {
       ) {
         const latVal = params.focus && Number.isFinite(parsedLat) ? parsedLat : null;
         const lonVal = params.focus && Number.isFinite(parsedLon) ? parsedLon : null;
-        const sweepPairs = adsbClient.scannedCells && adsbClient.scannedCells.size < 103 ? 8 : 5;
+        const totalHubs = adsbClient.getStatus?.()?.scanProgress?.total || 155;
+        const sweepPairs = adsbClient.scannedCells && adsbClient.scannedCells.size < totalHubs ? 8 : 5;
         scheduleBackground(async () => {
           const wantSpecial = Date.now() - (adsbClient.lastSpecialFeedMs || 0) >= 60_000;
-          const hRes = await adsbClient.harvestServerlessBatch({ lat: latVal, lon: lonVal, pairs: sweepPairs, includeSpecial: wantSpecial });
+          const hRes = await adsbClient.harvestServerlessBatch({
+            lat: latVal,
+            lon: lonVal,
+            pairs: sweepPairs,
+            includeSpecial: wantSpecial,
+            includeFleetTypes: Boolean(adsbClient.minProviderIntervalMs >= 100)
+          });
           if (!hRes?.leasedByOther) {
             if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
               Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
               oceanicEstimator.lastBackgroundLookupMs = Date.now();
-              await oceanicEstimator.flushLookupsBatch(5).catch(() => {});
+              await oceanicEstimator.flushLookupsBatch(10).catch(() => {});
             }
             await persistServerlessState(false);
           }
@@ -732,12 +776,15 @@ export function createRequestHandler(options = {}) {
       }
 
       if (pathname === '/api/cron/harvest') {
-        if (cronSecret) {
-          const authHeader = String(req.headers?.authorization || '');
-          const keyParam = String(reqUrl.searchParams.get('key') || '');
-          if (authHeader !== `Bearer ${cronSecret}` && keyParam !== cronSecret) {
-            return sendJson(req, res, 401, { ok: false, error: 'Unauthorized cron request' });
+        const authHeader = String(req.headers?.authorization || '');
+        const keyParam = String(reqUrl.searchParams.get('key') || '');
+        const authMatches = Boolean(cronSecret && (authHeader === `Bearer ${cronSecret}` || keyParam === cronSecret));
+        if (req.method === 'POST') {
+          if (!cronSecret || !authMatches) {
+            return sendJson(req, res, 401, { ok: false, error: 'CRON_SECRET required for POST ingestion' });
           }
+        } else if (cronSecret && !authMatches) {
+          return sendJson(req, res, 401, { ok: false, error: 'Unauthorized cron request' });
         }
         const rl = cronLimiter(ip);
         if (!rl.allowed) {
@@ -764,16 +811,31 @@ export function createRequestHandler(options = {}) {
         lastCronHarvestMs = nowCron;
 
         await ensureHydrated();
-        const pairs = Math.max(1, Math.min(22, Number(reqUrl.searchParams.get('pairs') || 14)));
-        let openSkyRefreshed = false;
+        let openSkyIngested = 0;
+        if (req.method === 'POST') {
+          try {
+            const body = await readRequestJsonBody(req);
+            if (Array.isArray(body?.openskyStates) && typeof adsbClient.ingestOpenSkyStates === 'function') {
+              const ingestRes = adsbClient.ingestOpenSkyStates(body.openskyStates, body.updatedAt || Date.now());
+              openSkyIngested = ingestRes?.ingested || 0;
+            }
+          } catch {
+            return sendJson(req, res, 400, { ok: false, error: 'Invalid POST ingestion payload' });
+          }
+        }
+
+        const pairs = Math.max(1, Math.min(24, Number(reqUrl.searchParams.get('pairs') || 16)));
+        const includeFleetTypes = reqUrl.searchParams.get('fleet') !== '0' &&
+          (Boolean(adsbClient.minProviderIntervalMs >= 100) || reqUrl.searchParams.get('fleet') === '1');
+        let openSkyRefreshed = openSkyIngested > 0;
         let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0, leasedByOther: false };
 
         const hasOpenSkyAuth = Boolean((adsbClient.clientId && adsbClient.clientSecret) || (adsbClient.username && adsbClient.password));
-        const openSkyTask = (hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function')
+        const openSkyTask = (!openSkyIngested && hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function')
           ? adsbClient.fetchOpenSky().catch(() => null)
           : Promise.resolve(null);
         const hubBatchTask = typeof adsbClient.harvestServerlessBatch === 'function'
-          ? adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, bypassLease: false })
+          ? adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, includeFleetTypes, bypassLease: false })
           : Promise.resolve(harvestResult);
 
         const [osRes, batchRes] = await Promise.all([openSkyTask, hubBatchTask]);
@@ -782,7 +844,12 @@ export function createRequestHandler(options = {}) {
         }
         if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
           openSkyRefreshed = true;
-          oceanicEstimator.observeLiveFlights(osRes.flights);
+          if (typeof adsbClient.ingestOpenSkyStates === 'function') {
+            const mergedOs = adsbClient.ingestOpenSkyStates(osRes.flights, osRes.updatedAt || Date.now());
+            openSkyIngested += mergedOs?.ingested || 0;
+          } else {
+            oceanicEstimator.observeLiveFlights(osRes.flights);
+          }
           if (!harvestResult.totalHarvested) {
             harvestResult.totalHarvested = osRes.flights.length;
             harvestResult.hubCount = osRes.flights.length;
@@ -791,9 +858,9 @@ export function createRequestHandler(options = {}) {
 
         let routesResolved = 0;
         if (!harvestResult?.leasedByOther && typeof oceanicEstimator.flushLookupsBatch === 'function') {
-          routesResolved = await oceanicEstimator.flushLookupsBatch(8);
+          routesResolved = await oceanicEstimator.flushLookupsBatch(16);
         }
-        const persisted = !harvestResult?.leasedByOther
+        const persisted = (!harvestResult?.leasedByOther || openSkyIngested > 0)
           ? await persistServerlessState(true)
           : false;
         snapshotCache.clear();
@@ -801,6 +868,7 @@ export function createRequestHandler(options = {}) {
           ok: true,
           runtime: serverless ? 'vercel-serverless' : 'node-server',
           openSkyRefreshed,
+          openSkyIngested,
           ...harvestResult,
           routesResolved,
           oceanicAnchors: oceanicEstimator.getStats().trackedAnchors,

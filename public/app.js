@@ -80,6 +80,8 @@ const state = {
   watchOnly: false,
   airportDirFilter: 'all',
   watchlist: new Set(),
+  openSkySupplement: new Map(),
+  openSkySupplementSyncedAt: 0,
   frameScratch: new Map(),
   frameList: []
 };
@@ -1527,7 +1529,7 @@ function formatSourceTitle(src, scanProgress) {
     if (scanProgress && scanProgress.completed < scanProgress.total) {
       return t('srcGridScanning', { done: scanProgress.completed, total: scanProgress.total });
     }
-    return t('srcGridComplete', { total: scanProgress?.total || 103 });
+    return t('srcGridComplete', { total: scanProgress?.total || 155 });
   }
   if (src === 'adsb-local') return t('srcLocalDual');
   if (src === 'adsblol') return t('srcAdsbLol');
@@ -1550,7 +1552,7 @@ function pruneClientCaches(activeFlights) {
     if (!activeSet.has(k)) state.frameScratch.delete(k);
   }
   const nowSec = Math.floor(Date.now() / 1000);
-  if (state.trackHistory.size > 2000) {
+  if (state.trackHistory.size > 4000) {
     for (const [k, hist] of state.trackHistory.entries()) {
       if (k === state.selectedIcao) continue;
       if (!hist.length || nowSec - hist[hist.length - 1].ts > 900) {
@@ -1558,8 +1560,8 @@ function pruneClientCaches(activeFlights) {
       }
     }
   }
-  if (state.enrichmentCache.size > 800) {
-    const excess = state.enrichmentCache.size - 600;
+  if (state.enrichmentCache.size > 2000) {
+    const excess = state.enrichmentCache.size - 1600;
     let removed = 0;
     for (const k of state.enrichmentCache.keys()) {
       if (k === state.selectedIcao) continue;
@@ -1573,6 +1575,148 @@ function pruneClientCaches(activeFlights) {
       if (nowMs - v.at > 30 * 60_000) state.metarCache.delete(k);
     }
   }
+}
+
+const OPENSKY_UNION_TS_KEY = 'aeroglobe_os_union_at';
+const OPENSKY_UNION_CACHE_KEY = 'aeroglobe_os_union_v1';
+let openSkyUnionTimer = null;
+
+function mergeOpenSkySupplement(serverFlights) {
+  if (!Array.isArray(serverFlights) || state.provider !== 'opensky') return serverFlights;
+  if (state.openSkySupplement.size === 0) return serverFlights;
+  const ageMs = Date.now() - state.openSkySupplementSyncedAt;
+  if (ageMs < 0 || ageMs > 180_000) return serverFlights;
+
+  const liveIcaos = new Set();
+  const estIndexByIcao = new Map();
+  const merged = serverFlights.slice();
+  for (let i = 0; i < merged.length; i++) {
+    const f = merged[i];
+    if (!f?.icao24) continue;
+    if (f.estimated) {
+      estIndexByIcao.set(f.icao24, i);
+    } else {
+      liveIcaos.add(f.icao24);
+    }
+  }
+
+  const dtSec = Math.min(90, Math.max(0, ageMs / 1000));
+  for (const [icao24, baseFlight] of state.openSkySupplement.entries()) {
+    if (liveIcaos.has(icao24)) continue;
+    const moved = dtSec > 1 ? extrapolateLiveFlight(hydrateFlight(baseFlight), dtSec) : hydrateFlight(baseFlight);
+    if (estIndexByIcao.has(icao24)) {
+      const idx = estIndexByIcao.get(icao24);
+      const est = merged[idx];
+      if (est) {
+        if (est.origin && !moved.origin) moved.origin = est.origin;
+        if (est.destination && !moved.destination) moved.destination = est.destination;
+        if (est.originCoords && !moved.originCoords) moved.originCoords = est.originCoords;
+        if (est.destCoords && !moved.destCoords) moved.destCoords = est.destCoords;
+        if (est.aircraftType && est.aircraftType !== 'ADS-B' && (!moved.aircraftType || moved.aircraftType === 'ADS-B')) {
+          moved.aircraftType = est.aircraftType;
+          moved.aircraftLabel = est.aircraftLabel || est.aircraftType;
+        }
+        if (est.registration && est.registration !== icao24.toUpperCase() && moved.registration === icao24.toUpperCase()) {
+          moved.registration = est.registration;
+        }
+      }
+      merged[idx] = moved;
+    } else {
+      merged.push(moved);
+    }
+  }
+  return merged;
+}
+
+function hydrateOpenSkySupplementMap(flights, syncedAt) {
+  if (!Array.isArray(flights) || flights.length === 0) return false;
+  state.openSkySupplement.clear();
+  for (let i = 0; i < flights.length; i++) {
+    const f = flights[i];
+    if (f && f.icao24 && !f.onGround) {
+      state.openSkySupplement.set(f.icao24, f);
+    }
+  }
+  state.openSkySupplementSyncedAt = syncedAt || Date.now();
+  return state.openSkySupplement.size > 0;
+}
+
+function scheduleOpenSkyUnionSupplement() {
+  if (openSkyUnionTimer) return;
+
+  const applySupplementToLive = () => {
+    if (!state.backendAvailable || state.provider !== 'opensky' || state.rawFlights.length === 0) return;
+    const nowMs = performance.now();
+    const combined = mergeOpenSkySupplement(state.rawFlights);
+    if (combined.length !== state.rawFlights.length) {
+      captureSmoothBlends(combined, nowMs);
+      state.rawFlights = combined;
+      state.lastSyncMs = nowMs;
+      applySearchFilter();
+    }
+  };
+
+  // Reuse recent sessionStorage OpenSky vectors across tab reloads at 0 upstream cost
+  try {
+    const rawCache = window.sessionStorage?.getItem(OPENSKY_UNION_CACHE_KEY);
+    if (rawCache) {
+      const parsed = JSON.parse(rawCache);
+      if (parsed && Array.isArray(parsed.flights) && typeof parsed.at === 'number' && Date.now() - parsed.at < 150_000) {
+        if (hydrateOpenSkySupplementMap(parsed.flights, parsed.at)) {
+          applySupplementToLive();
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  const runOnce = async () => {
+    if (document.hidden || !state.backendAvailable || state.provider !== 'opensky') return;
+    const now = Date.now();
+    try {
+      const lastGlobal = Number(window.localStorage?.getItem(OPENSKY_UNION_TS_KEY) || 0);
+      if (lastGlobal > 0 && now - lastGlobal < 110_000) return;
+      window.localStorage?.setItem(OPENSKY_UNION_TS_KEY, String(now));
+    } catch {
+      // Proceed without cross-tab storage lock
+    }
+    try {
+      const res = await liveClient.fetchOpenSky(false);
+      if (res?.ok && Array.isArray(res.flights) && res.flights.length > 0) {
+        const stamp = res.updatedAt || Date.now();
+        if (hydrateOpenSkySupplementMap(res.flights, stamp)) {
+          try {
+            window.sessionStorage?.setItem(OPENSKY_UNION_CACHE_KEY, JSON.stringify({
+              at: stamp,
+              flights: res.flights.slice(0, 12000).map((f) => ({
+                icao24: f.icao24,
+                callsign: f.callsign,
+                lat: f.lat,
+                lon: f.lon,
+                altitudeFt: f.altitudeFt,
+                speedKts: f.speedKts,
+                heading: f.heading,
+                verticalRateFpm: f.verticalRateFpm || 0,
+                squawk: f.squawk,
+                originCountry: f.originCountry,
+                source: 'opensky',
+                lastContact: f.lastContact
+              }))
+            }));
+          } catch {
+            // Session quota optional
+          }
+          applySupplementToLive();
+        }
+      }
+    } catch {
+      // Non-fatal residential supplement failure
+    }
+  };
+
+  setTimeout(() => { runOnce(); }, 2200);
+  openSkyUnionTimer = setInterval(() => { runOnce(); }, 125_000);
 }
 
 function saveClientSnapshot(payload, hydratedFlights = null) {
@@ -1648,6 +1792,7 @@ function handleLivePayload(payload) {
     } else {
       incoming = (payload.flights || []).map(hydrateFlight);
     }
+    incoming = mergeOpenSkySupplement(incoming);
     captureSmoothBlends(incoming, nowMs);
     state.activeSource = payload.activeSource || state.provider;
     state.lastScanProgress = payload.scanProgress || null;
@@ -1655,7 +1800,7 @@ function handleLivePayload(payload) {
     state.lastSyncMs = nowMs;
     state.lastUpdatedAt = payload.updatedAt || Date.now();
     recordTrackPoints(state.rawFlights);
-    if (++payloadTickCount % 20 === 0 || state.renderedPos.size > 14000) {
+    if (++payloadTickCount % 20 === 0 || state.renderedPos.size > 30000) {
       pruneClientCaches(incoming);
     }
     saveClientSnapshot(payload, incoming);
@@ -2590,6 +2735,7 @@ async function init() {
     state.backendWakeAttempts = 0;
     loadAirports(); // Non-blocking enrichment of 66 hub coordinates
     startBackendPolling(false);
+    scheduleOpenSkyUnionSupplement();
 
     // Non-blocking post-paint camera boost only if initial viewport happens to be sparse
     const camLat = globe.targetLat;

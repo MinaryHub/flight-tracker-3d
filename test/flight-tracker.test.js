@@ -6,10 +6,11 @@ import {
   deadReckonFlight,
   LiveAdsbClient,
   GLOBAL_LIVE_HUBS,
-  OCEANIC_CORRIDOR_HUBS
+  OCEANIC_CORRIDOR_HUBS,
+  GLOBAL_FLEET_TYPE_GROUPS
 } from '../src/opensky.js';
 import { AircraftEnrichmentService, parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
-import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage, isOverOpenOcean } from '../src/oceanic-estimator.js';
+import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage, isOverOpenOcean, haversineKm } from '../src/oceanic-estimator.js';
 import {
   resolveAircraftCountry,
   decodeCallsign,
@@ -1048,10 +1049,10 @@ test('Vercel serverless handler normalizes rewrite URLs, hydrates once, and serv
   }
 });
 
-test('GLOBAL_LIVE_HUBS preserves 103 unique hubs and interleaves first 12 hubs across >= 5 continents', () => {
-  assert.equal(GLOBAL_LIVE_HUBS.length, 103);
+test('GLOBAL_LIVE_HUBS preserves 155 unique hubs and interleaves first 12 hubs across >= 5 continents', () => {
+  assert.equal(GLOBAL_LIVE_HUBS.length, 155);
   const uniqueIds = new Set(GLOBAL_LIVE_HUBS.map((h) => h.id));
-  assert.equal(uniqueIds.size, 103);
+  assert.equal(uniqueIds.size, 155);
 
   const first12Prefixes = new Set(GLOBAL_LIVE_HUBS.slice(0, 12).map((h) => h.id.split('-')[0]));
   assert.ok(first12Prefixes.size >= 5, `Expected >=5 continental prefixes in first 12 hubs, got ${Array.from(first12Prefixes).join(',')}`);
@@ -2361,7 +2362,7 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v10/);
+  assert.match(swJs, /aeroglobe-static-v11/);
 });
 
 test('46. OCEANIC_CORRIDOR_HUBS interleaving, 25-min Satcom ADS-C/HFDL retention, and 150km coastal gateway mask eliminate oceanic blind spots', async () => {
@@ -2744,7 +2745,7 @@ test('50. 15,000-flight compact v2 Redis warm-start persists and restores 12,000
 
     const ok = await writer.saveWarmStartState();
     assert.equal(ok, true);
-    assert.ok(savedBytes > 100_000 && savedBytes <= 880_000, `Expected 12,000-flight compact Redis payload <=880KB, got ${savedBytes} bytes`);
+    assert.ok(savedBytes > 10_000 && savedBytes <= 880_000, `Expected 12,000-flight compact gz Redis payload <=880KB, got ${savedBytes} bytes`);
 
     const reader = new LiveAdsbClient({
       serverless: true,
@@ -2957,5 +2958,314 @@ test('53. Zero-waterfall <head> __aeroglobeBootPromise prefetch, modulepreload, 
   assert.match(keepaliveYml, /harvest_wave\s+21/);
   assert.match(keepaliveYml, /warm_edge/);
 });
+
+test('54. GLOBAL_FLEET_TYPE_GROUPS (~180+ types), fetchGlobalFleetTypesBatch + /ladd+/pia, and interleaved harvestServerlessBatch', async () => {
+  assert.equal(GLOBAL_FLEET_TYPE_GROUPS.length, 7);
+  const allTypes = new Set(GLOBAL_FLEET_TYPE_GROUPS.flatMap((csv) => csv.split(',').map((s) => s.trim()).filter(Boolean)));
+  assert.ok(allTypes.size >= 180, `Expected >=180 unique ICAO types across 7 groups, got ${allTypes.size}`);
+
+  const origFetch = globalThis.fetch;
+  try {
+    const calledUrls = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      calledUrls.push(s);
+      if (s.includes('/v2/type/')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [
+                { hex: '71f001', flight: 'KAL901 ', t: 'B77W', lat: 56.2, lon: 84.5, alt_baro: 36000, gs: 490, track: 300 },
+                { hex: '71f002', flight: 'AFR264 ', t: 'A359', lat: 43.1, lon: 68.4, alt_baro: 38000, gs: 505, track: 88 }
+              ]
+            };
+          }
+        };
+      }
+      if (s.includes('/v2/ladd')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ac: [{ hex: 'a90001', flight: 'N900LX ', t: 'GLF6', lat: 39.2, lon: -104.5, alt_baro: 43000, gs: 485, track: 95 }] };
+          }
+        };
+      }
+      if (s.includes('/v2/pia')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ac: [{ hex: 'a90002', flight: 'PIA001 ', t: 'GLEX', lat: 34.0, lon: -85.0, alt_baro: 41000, gs: 470, track: 270 }] };
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ac: [{ hex: '71f003', flight: 'AAR102 ', t: 'A321', lat: 37.5, lon: 126.9, alt_baro: 28000, gs: 430, track: 180 }] };
+        }
+      };
+    };
+
+    const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+    const batch = await client.fetchGlobalFleetTypesBatch({ groups: 3, includeLaddPia: true });
+    assert.equal(batch.ok, true);
+    assert.equal(batch.groupsCompleted, 3);
+    assert.equal(batch.laddPiaCount, 2);
+    assert.equal(client.fleetTypeCursor, 3);
+    assert.equal(client.hubFlights.has('71f001'), true);
+    assert.equal(client.hubFlights.has('a90001'), true);
+    assert.equal(client.hubFlights.has('a90002'), true);
+
+    // Interleaved harvestServerlessBatch with includeFleetTypes: true runs adsb.fi geographic hubs + adsb.lol /v2/type/*
+    calledUrls.length = 0;
+    const interleaved = await client.harvestServerlessBatch({ pairs: 2, includeSpecial: false, includeFleetTypes: true });
+    assert.equal(interleaved.pairsCompleted, 2);
+    assert.equal(interleaved.fleetGroupsCompleted, 2);
+    assert.ok(calledUrls.some((u) => u.includes('opendata.adsb.fi/api/v3/lat/')), 'Expected geographic adsb.fi query in parallel');
+    assert.ok(calledUrls.some((u) => u.includes('api.adsb.lol/v2/type/')), 'Expected global fleet-type adsb.lol query in parallel');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('55. Geometric global coverage audit verifies all 155 hubs eliminate previously blind continental & corridor gaps (<=463km)', () => {
+  const corridors = [
+    ['Moscow', 55.75, 37.62],
+    ['Baku/Caucasus', 40.4, 49.9],
+    ['Almaty', 43.2, 76.9],
+    ['Tashkent', 41.3, 69.2],
+    ['Tehran', 35.7, 51.4],
+    ['Baghdad', 33.3, 44.4],
+    ['Jeddah', 21.5, 39.2],
+    ['Urumqi', 43.8, 87.6],
+    ['Kunming', 25.0, 102.7],
+    ['Novosibirsk', 55.0, 82.9],
+    ['Borneo', 5.9, 116.1],
+    ['Cairns', -16.9, 145.8],
+    ['Manaus', -3.1, -60.0],
+    ['Recife', -8.0, -34.9],
+    ['Halifax', 44.6, -63.6],
+    ['Dakar', 14.7, -17.4],
+    ['Luanda', -8.8, 13.2]
+  ];
+  for (const [name, lat, lon] of corridors) {
+    let minKm = Infinity;
+    for (let i = 0; i < GLOBAL_LIVE_HUBS.length; i++) {
+      const d = haversineKm(lat, lon, GLOBAL_LIVE_HUBS[i].lat, GLOBAL_LIVE_HUBS[i].lon);
+      if (d < minKm) minKm = d;
+    }
+    assert.ok(minKm <= 463, `Expected ${name} (${lat},${lon}) within 250NM (463km) of a hub, nearest is ${Math.round(minKm)}km`);
+  }
+});
+
+test('56. 3-network union ingestOpenSkyStates & POST /api/cron/harvest security (401 without secret, 200 gzipped Bearer ingest preserving rich metadata)', async () => {
+  const zlib = await import('node:zlib');
+  const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Pre-seed rich adsb.fi aircraft metadata that OpenSky union must NOT clobber
+  client.hubFlights.set('71be88', {
+    fetchedAt: Date.now() - 40_000,
+    flight: {
+      icao24: '71be88',
+      callsign: 'KAL088',
+      aircraftType: 'B77W',
+      aircraftLabel: 'BOEING 777-300ER',
+      registration: 'HL8008',
+      lat: 37.4,
+      lon: 126.4,
+      altitudeFt: 34000,
+      speedKts: 470,
+      heading: 75,
+      lastContact: nowSec - 40,
+      onGround: false
+    }
+  });
+
+  const sampleVectors = [
+    // Overlapping aircraft with newer position -> updates kinematics but preserves B77W + HL8008!
+    ['71be88', 'KAL088  ', 'Republic of Korea', nowSec, nowSec, 127.2, 37.6, 10668, false, 245, 78, 0, null, 10700, '2415', false, 0],
+    // OpenSky-exclusive aircraft in remote airspace -> added to union!
+    ['4b1801', 'SWR188  ', 'Switzerland', nowSec, nowSec, 72.4, 42.1, 11278, false, 250, 92, 0, null, 11300, '1000', false, 0]
+  ];
+
+  // Part A: Without CRON_SECRET, POST /api/cron/harvest must return 401
+  const noSecretApp = createRequestHandler({ serverless: true, adsbClient: client, cronSecret: '' });
+  const invokePost = (handler, url, headers = {}, rawBody = Buffer.alloc(0)) => new Promise((resolve) => {
+    const chunks = [];
+    const req = {
+      method: 'POST',
+      url,
+      headers: { host: 'aeroglobe.vercel.app', ...headers },
+      socket: { remoteAddress: '4.4.4.4' },
+      body: rawBody
+    };
+    const res = {
+      status: 200,
+      headers: {},
+      writeHead(s, h) { this.status = s; this.headers = h || {}; },
+      end(body) {
+        if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body));
+        resolve({ status: this.status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      }
+    };
+    handler(req, res, { waitUntil: () => {} });
+  });
+
+  try {
+    const denied = await invokePost(noSecretApp.handler, '/api/cron/harvest?pairs=1&fleet=0');
+    assert.equal(denied.status, 401);
+  } finally {
+    noSecretApp.close();
+  }
+
+  // Part B: With CRON_SECRET + gzipped OpenSky payload, POST ingests cleanly & preserves rich metadata
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: true, status: 200, async json() { return { ac: [] }; } });
+    const authApp = createRequestHandler({
+      serverless: true,
+      adsbClient: client,
+      cronSecret: 'union-secret-123',
+      cronRateLimitPerMin: 10
+    });
+    try {
+      const gzBody = zlib.gzipSync(Buffer.from(JSON.stringify({ updatedAt: Date.now(), openskyStates: sampleVectors }), 'utf8'));
+      const okRes = await invokePost(
+        authApp.handler,
+        '/api/cron/harvest?pairs=1&fleet=0',
+        { authorization: 'Bearer union-secret-123', 'content-encoding': 'gzip', 'content-type': 'application/json' },
+        gzBody
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.json.openSkyRefreshed, true);
+      assert.equal(okRes.json.openSkyIngested, 2);
+
+      const mergedKal = client.hubFlights.get('71be88')?.flight;
+      assert.equal(mergedKal.aircraftType, 'B77W', 'OpenSky union must preserve rich adsb.fi aircraftType');
+      assert.equal(mergedKal.registration, 'HL8008', 'OpenSky union must preserve rich adsb.fi registration');
+      assert.equal(mergedKal.lon, 127.2, 'OpenSky union should update newer coordinates');
+      assert.equal(client.hubFlights.has('4b1801'), true, 'OpenSky-exclusive flight must be added to global union');
+    } finally {
+      authApp.close();
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('57. 25,000-flight gz: Gzip-Base64 Redis persistence in LiveAdsbClient (20k flights <500KB) & OceanicEstimator (8k anchors <500KB) + plain JSON compat', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const redisKv = new Map();
+    const savedSizes = new Map();
+    globalThis.fetch = async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('upstash.gztest')) {
+        if (opts.method === 'POST') {
+          const cmd = JSON.parse(opts.body);
+          if (cmd[0] === 'SET') {
+            redisKv.set(cmd[1], cmd[2]);
+            savedSizes.set(cmd[1], String(cmd[2]).length);
+            return { ok: true, status: 200, async json() { return { result: 'OK' }; } };
+          }
+        }
+        const m = s.match(/\/get\/([^/?]+)/);
+        if (m) {
+          const key = decodeURIComponent(m[1]);
+          return { ok: true, status: 200, async json() { return { result: redisKv.get(key) ?? null }; } };
+        }
+      }
+      return origFetch(url, opts);
+    };
+
+    const now = Date.now();
+    // Part A: 20,000 flights in LiveAdsbClient compressed under 500 KB
+    const writer = new LiveAdsbClient({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
+    writer.fleetTypeCursor = 5;
+    for (let i = 0; i < 20000; i++) {
+      const hex = (0x500000 + i).toString(16);
+      writer.hubFlights.set(hex, {
+        fetchedAt: now - (i % 180) * 1000,
+        flight: {
+          icao24: hex,
+          callsign: `DLH${100 + (i % 900)}`,
+          lat: Number(((i % 140) - 70 + 0.1234).toFixed(4)),
+          lon: Number(((i % 340) - 170 + 0.5678).toFixed(4)),
+          altitudeFt: 35000,
+          altitudeM: 10668,
+          speedKts: 478,
+          speedMs: 246,
+          heading: (i * 11) % 360,
+          verticalRateFpm: 0,
+          aircraftType: i % 2 === 0 ? 'A359' : 'B789',
+          registration: hex.toUpperCase(),
+          squawk: '----',
+          positionSource: 'ADS-B'
+        }
+      });
+    }
+    assert.equal(await writer.saveWarmStartState(), true);
+    const warmKey = 'aeroglobe:live_warmstart:v1';
+    assert.ok(String(redisKv.get(warmKey)).startsWith('gz:'), 'Expected gz: prefix for compressed warm-start');
+    assert.ok(savedSizes.get(warmKey) < 500_000, `Expected 20,000 flights gz payload <500KB, got ${savedSizes.get(warmKey)}B`);
+
+    const reader = new LiveAdsbClient({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
+    const restoredFlights = await reader.loadWarmStartState();
+    assert.equal(restoredFlights, 20000);
+    assert.equal(reader.fleetTypeCursor, 5);
+
+    // Part B: 8,000 anchors in OceanicEstimator compressed under 500 KB
+    const estWriter = new OceanicEstimator({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
+    for (let i = 0; i < 8000; i++) {
+      const hex = (0x600000 + i).toString(16);
+      estWriter.anchors.set(hex, {
+        observedAtMs: now - (i % 600) * 1000,
+        routeState: 'idle',
+        route: null,
+        routeCheckedAt: 0,
+        flight: {
+          icao24: hex,
+          callsign: `UAL${100 + (i % 900)}`,
+          lat: Number((30 + (i % 30) * 0.5).toFixed(3)),
+          lon: Number((-160 + (i % 60) * 0.5).toFixed(3)),
+          altitudeFt: 36000,
+          speedKts: 485,
+          heading: 72,
+          aircraftType: 'B77W',
+          onGround: false
+        }
+      });
+    }
+    assert.equal(await estWriter.savePersistedState(), true);
+    const anchorKey = 'aeroglobe:oceanic_anchors:v1';
+    assert.ok(String(redisKv.get(anchorKey)).startsWith('gz:'), 'Expected gz: prefix for compressed oceanic anchors');
+    assert.ok(savedSizes.get(anchorKey) < 500_000, `Expected 8,000 anchors gz payload <500KB, got ${savedSizes.get(anchorKey)}B`);
+
+    const estReader = new OceanicEstimator({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
+    const restoredAnchors = await estReader.loadPersistedState();
+    assert.equal(restoredAnchors, 8000);
+
+    // Part C: Backward compatibility with legacy plain-JSON Redis values
+    redisKv.set(warmKey, JSON.stringify({
+      version: 1,
+      savedAt: now,
+      flights: [{ icao24: '71legacy', fetchedAt: now - 5000, flight: { icao24: '71legacy', callsign: 'KAL001', lat: 37.5, lon: 126.9, altitudeFt: 35000, speedKts: 480, heading: 90 } }]
+    }));
+    const legacyReader = new LiveAdsbClient({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
+    assert.equal(await legacyReader.loadWarmStartState(), 1);
+    assert.equal(legacyReader.hubFlights.has('71legacy'), true);
+
+    estWriter.stop();
+    estReader.stop();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 

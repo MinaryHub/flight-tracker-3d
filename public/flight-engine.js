@@ -63,7 +63,9 @@ export const STATIC_AIRPORTS = [
 
 function parseOpenSkyVector(v, nowSec) {
   if (!Array.isArray(v) || typeof v[5] !== 'number' || typeof v[6] !== 'number') return null;
-  if (v[8]) return null; // airborne only
+  const spdKts = Math.round((typeof v[9] === 'number' ? v[9] : 0) * 1.94384);
+  const vrFpm = Math.round((typeof v[11] === 'number' ? v[11] : 0) * 196.85);
+  if (v[8] && !(spdKts >= 95 && vrFpm >= 250)) return null; // airborne & liftoff only
   const icao24 = String(v[0] || '').trim().toLowerCase();
   if (!icao24) return null;
 
@@ -261,7 +263,7 @@ export async function detectBackendConnection({
 
 export class LiveBrowserAdsbClient {
   constructor() {
-    this.maxFlights = 15000;
+    this.maxFlights = 25000;
     this.openSkyBackoffUntil = 0;
     this.lastOpenSkyFetch = 0;
     this.lastOpenSkyError = null;

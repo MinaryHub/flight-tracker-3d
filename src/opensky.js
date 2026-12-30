@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { resolveAircraftCountry, decodeCallsign } from '../public/aviation-meta.js';
 
 const OPENSKY_STATES_URL = 'https://opensky-network.org/api/states/all';
@@ -11,11 +12,30 @@ const FLYITALY_GLOBAL_URL = 'https://api.flyitalyadsb.com/v2/lat/0/lon/0/dist/20
 const UPSTASH_WARMSTART_KEY = 'aeroglobe:live_warmstart:v1';
 const UPSTASH_OPENSKY_KEY = 'aeroglobe:opensky_global:v1';
 const UPSTASH_HARVEST_LOCK_KEY = 'aeroglobe:lock:harvest:v1';
-const MAX_WARMSTART_FLIGHTS = 15000;
+const MAX_WARMSTART_FLIGHTS = 25000;
 
 const USER_AGENT = 'AeroGlobe3D/1.5 (+https://github.com/MinaryHub/flight-tracker-3d)';
 
-// 103-cell seamless global grid (~463km / 250NM radius overlapping circles) grouped by continent/corridor.
+// Planet-wide ICAO aircraft type groups queried via api.adsb.lol/v2/type/{CSV} (no 250NM radius limit).
+// 7 grouped calls cover ~260 commercial, cargo, regional, bizjet, GA piston/turboprop, rotorcraft & military types worldwide.
+export const GLOBAL_FLEET_TYPE_GROUPS = [
+  // G1: Narrowbody Airbus & Boeing mainline workhorses
+  'A318,A319,A320,A321,A19N,A20N,A21N,B732,B733,B734,B735,B736,B737,B738,B739,B37M,B38M,B39M,B3XM,B752,B753,B712,MD82,MD83,MD88',
+  // G2: Widebody long-haul airliners & heavy cargo freighters
+  'B742,B744,B748,B762,B763,B764,B772,B773,B77L,B77W,B788,B789,B78X,A306,A310,A332,A333,A338,A339,A342,A343,A345,A346,A359,A35K,A388,MD11,DC10,IL76,A124,BLCF',
+  // G3: Regional jets & commercial turboprops (including CIS/Chinese regional fleets)
+  'E170,E75L,E75S,E190,E195,E290,E295,E135,E140,E145,BCS1,BCS3,CRJ1,CRJ2,CRJ7,CRJ9,CRJX,AT43,AT45,AT46,AT72,AT73,AT75,AT76,DH8A,DH8B,DH8C,DH8D,SF34,SB20,SU95,ARJ2,C919,B190,JS32,JS41,SW4,E120,F50,F70,F100,AN12,AN24,AN26,YK40,T154,T204',
+  // G4: Business jets
+  'C25A,C25B,C25C,C25M,C501,C510,C525,C550,C560,C56X,C650,C680,C68A,C700,C750,CL30,CL35,CL60,GL5T,GLEX,GL7T,G280,GLF4,GLF5,GLF6,GA5C,GA6C,GA7C,G150,E50P,E55P,E545,E550,E35L,FA50,FA7X,FA8X,F900,F2TH,H25B,HA4T,LJ31,LJ35,LJ45,LJ60,LJ75,PC24,PRM1,EA50,HDJT,BE40,GALX,ASTR,SJ30',
+  // G5: General Aviation single/twin piston & Cirrus/Cessna/Piper/Mooney/Caravan
+  'C150,C152,C162,C170,C172,C177,C180,C182,C185,C206,C208,C210,C310,C340,C402,C404,C414,C421,C425,C441,P28A,P28B,P28R,P28S,P28T,P32R,PA18,PA24,PA27,PA30,PA31,PA32,PA34,PA44,PA46,M20P,M20T,SR20,SR22,S22T,SF50',
+  // G6: General Aviation Diamond/Beechcraft/Pilatus/TBM/Vans/Utility & light twins
+  'DA20,DA40,DA42,DA50,DA62,BE20,BE30,B350,BE9L,BE9T,BE23,BE33,BE35,BE36,BE55,BE58,BE76,PC12,TBM7,TBM8,TBM9,RV4,RV6,RV7,RV8,RV9,RV10,RV12,RV14,DV20,AT8T,DHC2,DHC3,DHC6,BN2P,KODI,P68,C337,AC90,MU2,PAY2,P180,EPIC,GLID,ULAC',
+  // G7: Helicopters, tiltrotors & military transports/trainers/fighters
+  'EC20,EC30,EC35,EC45,EC55,AS32,AS50,AS55,AS65,A109,A119,A139,A169,A189,B06,B212,B407,B412,B429,B505,R22,R44,R66,S76,S92,H60,H47,CH47,H500,MD52,EN48,G2CA,C130,C30J,C17,C5M,K35R,KC46,A400,P8,E3TF,E2,T6,T38,TEX2,PC21,V22,EUFI,F16,F15,F18S,F35'
+];
+
+// 155-cell seamless global grid (~463km / 250NM radius overlapping circles) grouped by continent/corridor.
 // Interleaved round-robin so even partial/early serverless batches immediately cover all continents.
 const HUB_REGION_GROUPS = {
   eastAsia: [
@@ -32,7 +52,13 @@ const HUB_REGION_GROUPS = {
     { id: 'JP-N', name: 'Sapporo/Hokkaido', lat: 43.0, lon: 141.5 },
     { id: 'JP-S', name: 'Okinawa/Ryukyu', lat: 26.2, lon: 127.7 },
     { id: 'CN-NE', name: 'Shenyang/Harbin', lat: 43.8, lon: 125.3 },
-    { id: 'CN-NW', name: 'Xian/Lanzhou', lat: 35.0, lon: 107.0 }
+    { id: 'CN-NW', name: 'Xian/Lanzhou', lat: 35.0, lon: 107.0 },
+    { id: 'CN-SW', name: 'Kunming/Yunnan', lat: 25.0, lon: 102.7 },
+    { id: 'CN-XJ', name: 'Urumqi/Xinjiang', lat: 43.8, lon: 87.6 },
+    { id: 'CN-SD', name: 'Qingdao/Shandong', lat: 36.1, lon: 120.4 },
+    { id: 'CN-FJ', name: 'Fuzhou/Xiamen', lat: 25.9, lon: 119.3 },
+    { id: 'MN', name: 'Ulaanbaatar/Mongolia', lat: 47.9, lon: 106.9 },
+    { id: 'RU-FE', name: 'Vladivostok/Far East', lat: 43.5, lon: 132.2 }
   ],
   europe: [
     { id: 'UK-S', name: 'London/South UK', lat: 51.5, lon: -0.5 },
@@ -55,7 +81,17 @@ const HUB_REGION_GROUPS = {
     { id: 'IE', name: 'Dublin/Ireland', lat: 53.3, lon: -7.5 },
     { id: 'RO', name: 'Bucharest/Budapest', lat: 45.8, lon: 23.0 },
     { id: 'TR-E', name: 'Antalya/Cyprus', lat: 36.2, lon: 34.0 },
-    { id: 'ES-S', name: 'Canary Islands', lat: 28.1, lon: -15.4 }
+    { id: 'ES-S', name: 'Canary Islands', lat: 28.1, lon: -15.4 },
+    { id: 'UA-N', name: 'Kyiv/Ukraine', lat: 50.4, lon: 30.5 },
+    { id: 'BY', name: 'Minsk/Belarus', lat: 53.9, lon: 27.6 },
+    { id: 'RU-MOW', name: 'Moscow/Central Russia', lat: 55.8, lon: 37.6 },
+    { id: 'RU-LED', name: 'St Petersburg', lat: 59.9, lon: 30.3 },
+    { id: 'RU-KZN', name: 'Kazan/Volga', lat: 55.8, lon: 49.1 },
+    { id: 'RU-SVX', name: 'Yekaterinburg/Urals', lat: 56.8, lon: 60.6 },
+    { id: 'RU-OVB', name: 'Novosibirsk/West Siberia', lat: 55.0, lon: 82.9 },
+    { id: 'RU-KJA', name: 'Krasnoyarsk/Central Siberia', lat: 56.0, lon: 92.9 },
+    { id: 'RU-IKT', name: 'Irkutsk/Baikal', lat: 52.3, lon: 104.3 },
+    { id: 'GE-AZ', name: 'Tbilisi/Baku Caucasus Corridor', lat: 41.0, lon: 47.4 }
   ],
   northAmerica: [
     { id: 'US-NE', name: 'New York/Boston', lat: 41.2, lon: -73.0 },
@@ -80,7 +116,14 @@ const HUB_REGION_GROUPS = {
     { id: 'US-AK', name: 'Anchorage/Alaska', lat: 61.2, lon: -150.0 },
     { id: 'MX-E', name: 'Cancun/Yucatan', lat: 21.0, lon: -87.0 },
     { id: 'CAR-E', name: 'Puerto Rico/Caribbean', lat: 18.4, lon: -66.0 },
-    { id: 'CAR-W', name: 'Panama/Costa Rica', lat: 9.5, lon: -81.0 }
+    { id: 'CAR-W', name: 'Panama/Costa Rica', lat: 9.5, lon: -81.0 },
+    { id: 'CA-ATL', name: 'Halifax/Nova Scotia NAT', lat: 44.9, lon: -63.5 },
+    { id: 'CA-AB', name: 'Edmonton/Northern Alberta', lat: 53.5, lon: -113.5 },
+    { id: 'CA-QC', name: 'Quebec/Saguenay', lat: 47.5, lon: -71.2 },
+    { id: 'MX-N', name: 'Monterrey/North Mexico', lat: 25.7, lon: -100.3 },
+    { id: 'MX-NW', name: 'Baja/Cabo/Sonora', lat: 24.5, lon: -110.3 },
+    { id: 'CAR-CU', name: 'Havana/Cuba Corridor', lat: 22.8, lon: -81.8 },
+    { id: 'CAR-DO', name: 'Santo Domingo/Hispaniola', lat: 18.5, lon: -69.9 }
   ],
   seSouthAsia: [
     { id: 'SEA-MY', name: 'Singapore/Kuala Lumpur', lat: 2.2, lon: 103.0 },
@@ -93,19 +136,37 @@ const HUB_REGION_GROUPS = {
     { id: 'SEA-IDW', name: 'Jakarta/Java', lat: -6.5, lon: 108.0 },
     { id: 'IN-E', name: 'Kolkata/Dhaka', lat: 22.8, lon: 88.5 },
     { id: 'SEA-IDE', name: 'Bali/Sulawesi', lat: -7.5, lon: 116.0 },
-    { id: 'PK', name: 'Karachi/Lahore', lat: 28.0, lon: 70.0 }
+    { id: 'PK', name: 'Karachi/Lahore', lat: 28.0, lon: 70.0 },
+    { id: 'NP', name: 'Kathmandu/Himalaya', lat: 27.7, lon: 85.3 },
+    { id: 'IN-C', name: 'Hyderabad/Central India', lat: 17.8, lon: 78.5 },
+    { id: 'MM', name: 'Yangon/Bay of Bengal', lat: 16.8, lon: 96.2 },
+    { id: 'SEA-SUM', name: 'Medan/Sumatra', lat: 3.6, lon: 98.7 },
+    { id: 'SEA-BOR', name: 'Kota Kinabalu/Borneo', lat: 5.9, lon: 116.1 },
+    { id: 'SEA-CEL', name: 'Makassar/Sulawesi', lat: -5.1, lon: 119.5 }
   ],
   middleEast: [
     { id: 'ME-AE', name: 'Dubai/Doha/Muscat', lat: 25.0, lon: 54.5 },
     { id: 'ME-SA', name: 'Riyadh/Jeddah', lat: 24.0, lon: 44.0 },
-    { id: 'ME-IL', name: 'Cairo/Amman/Levant', lat: 30.5, lon: 33.5 }
+    { id: 'ME-IL', name: 'Cairo/Amman/Levant', lat: 30.5, lon: 33.5 },
+    { id: 'IR-N', name: 'Tehran/North Iran', lat: 35.7, lon: 51.4 },
+    { id: 'IR-S', name: 'Shiraz/Persian Gulf North', lat: 29.5, lon: 52.6 },
+    { id: 'IQ', name: 'Baghdad/Iraq Corridor', lat: 33.3, lon: 44.4 },
+    { id: 'ME-JED', name: 'Jeddah/Red Sea', lat: 21.5, lon: 39.2 },
+    { id: 'ME-OM', name: 'Muscat/Oman', lat: 23.6, lon: 58.5 },
+    { id: 'KZ-ALA', name: 'Almaty/East Kazakhstan', lat: 43.3, lon: 77.0 },
+    { id: 'KZ-NQZ', name: 'Astana/Central Steppe', lat: 51.0, lon: 71.5 },
+    { id: 'UZ-TAS', name: 'Tashkent/Silk Road', lat: 41.3, lon: 69.3 }
   ],
   oceania: [
     { id: 'AU-SYD', name: 'Sydney/Brisbane', lat: -31.0, lon: 151.5 },
     { id: 'AU-MEL', name: 'Melbourne/Adelaide', lat: -37.2, lon: 143.0 },
     { id: 'NZ', name: 'Auckland/Wellington', lat: -38.5, lon: 175.0 },
     { id: 'AU-PER', name: 'Perth/West Australia', lat: -31.9, lon: 116.0 },
-    { id: 'AU-DRW', name: 'Darwin/Timor Sea Gateway', lat: -12.4, lon: 130.9 }
+    { id: 'AU-DRW', name: 'Darwin/Timor Sea Gateway', lat: -12.4, lon: 130.9 },
+    { id: 'AU-BNE', name: 'Brisbane/Gold Coast', lat: -27.4, lon: 153.1 },
+    { id: 'AU-CNS', name: 'Cairns/North Queensland', lat: -16.9, lon: 145.8 },
+    { id: 'AU-ASP', name: 'Alice Springs/Outback', lat: -23.8, lon: 133.9 },
+    { id: 'NZ-S', name: 'Christchurch/South Island', lat: -43.5, lon: 172.5 }
   ],
   southAmerica: [
     { id: 'SA-BR1', name: 'Sao Paulo/Rio', lat: -23.2, lon: -45.5 },
@@ -113,14 +174,25 @@ const HUB_REGION_GROUPS = {
     { id: 'SA-AR', name: 'Buenos Aires/Montevideo', lat: -34.6, lon: -58.4 },
     { id: 'SA-PE', name: 'Lima/Quito', lat: -10.0, lon: -77.5 },
     { id: 'SA-CL', name: 'Santiago/Chile', lat: -33.4, lon: -70.7 },
-    { id: 'SA-BR2', name: 'Brasilia/Salvador', lat: -15.0, lon: -44.0 }
+    { id: 'SA-BR2', name: 'Brasilia/Salvador', lat: -15.0, lon: -44.0 },
+    { id: 'SA-REC', name: 'Recife/Fortaleza Gateway', lat: -7.2, lon: -35.8 },
+    { id: 'SA-MAO', name: 'Manaus/Amazon Airway', lat: -3.1, lon: -60.0 },
+    { id: 'SA-POA', name: 'Porto Alegre/South Brazil', lat: -30.0, lon: -51.2 },
+    { id: 'SA-VE', name: 'Caracas/Venezuela', lat: 10.5, lon: -66.9 },
+    { id: 'SA-BO', name: 'Santa Cruz/La Paz Bolivia', lat: -17.4, lon: -64.5 }
   ],
   africa: [
     { id: 'AF-ZA1', name: 'Johannesburg/Pretoria', lat: -26.1, lon: 28.2 },
     { id: 'AF-MA', name: 'Casablanca/Algiers', lat: 34.5, lon: -3.0 },
     { id: 'AF-ET', name: 'Addis Ababa/Nairobi', lat: 4.0, lon: 37.8 },
     { id: 'AF-NG', name: 'Lagos/West Africa', lat: 6.5, lon: 3.4 },
-    { id: 'AF-ZA2', name: 'Cape Town', lat: -33.9, lon: 18.6 }
+    { id: 'AF-ZA2', name: 'Cape Town', lat: -33.9, lon: 18.6 },
+    { id: 'AF-SN', name: 'Dakar/West Africa Gateway', lat: 14.7, lon: -17.4 },
+    { id: 'AF-GH', name: 'Accra/Abidjan', lat: 5.6, lon: -1.5 },
+    { id: 'AF-TN', name: 'Tunis/Central Med', lat: 36.8, lon: 10.2 },
+    { id: 'AF-SD', name: 'Khartoum/Red Sea West', lat: 15.6, lon: 32.5 },
+    { id: 'AF-TZ', name: 'Dar es Salaam/East Africa', lat: -6.8, lon: 39.3 },
+    { id: 'AF-AO', name: 'Luanda/Angola', lat: -8.8, lon: 13.2 }
   ],
   oceanic: [
     { id: 'PAC-HI', name: 'Honolulu/Hawaii', lat: 21.3, lon: -157.9, gateway: true, maskRadiusKm: 150 },
@@ -433,7 +505,7 @@ export class LiveAdsbClient {
         : (this.serverless && hasAuthAtInit ? 60_000 : 20_000)
     );
     // Virtually uncapped so global snapshots show ALL airborne aircraft worldwide
-    this.maxFlights = Number(options.maxFlights || process.env.MAX_FLIGHTS || 15000);
+    this.maxFlights = Number(options.maxFlights || process.env.MAX_FLIGHTS || 25000);
 
     // Single-shot global snapshot caches
     this.cachedOpenSky = [];
@@ -451,7 +523,7 @@ export class LiveAdsbClient {
     this.lastFlyItalyFetchMs = 0;
     this.lastFlyItalySuccessMs = 0;
 
-    // 103-cell seamless global grid aggregator + 22 oceanic satellite/HFDL corridors + priority camera queue
+    // 155-cell seamless global grid aggregator + 22 oceanic satellite/HFDL corridors + global fleet-type sweeps
     this.hubFlights = new Map(); // icao24 -> { flight, fetchedAt }
     this.scannedCells = new Set();
     this.scannedOceanicCorridors = new Set();
@@ -459,6 +531,12 @@ export class LiveAdsbClient {
     this.hubCursor = 0;
     this.oceanicCursor = 0;
     this.oceanicHarvestTick = 0;
+    this.fleetTypeCursor = 0;
+    this.lastFleetSweepFullMs = 0;
+    this.fleetGroupsCompletedInCycle = 0;
+    this.lastLaddPiaMs = 0;
+    this.openSkyIngestedCount = 0;
+    this.lastOpenSkyIngestAt = null;
     this.priorityQueue = [];
     this.harvesterTimer = null;
     this.harvesterBusy = false;
@@ -479,7 +557,7 @@ export class LiveAdsbClient {
     this.lastAdsbLolCallMs = 0;
     this.adsbFiBackoffUntilMs = 0;
     this.adsbLolBackoffUntilMs = 0;
-    this.upstreamCallCounts = { opensky: 0, flyitaly: 0, adsbfi: 0, adsblol: 0, singleIcao: 0, special: 0 };
+    this.upstreamCallCounts = { opensky: 0, flyitaly: 0, adsbfi: 0, adsblol: 0, singleIcao: 0, special: 0, fleetTypes: 0, laddPia: 0 };
 
     // Selected-aircraft high-frequency live tracker (5s per-ICAO cache + in-flight dedup + global upstream budget)
     this.singleAircraftCache = new Map(); // icao24 -> { at, flight }
@@ -1387,6 +1465,246 @@ export class LiveAdsbClient {
     return harvested;
   }
 
+  async _harvestAdsbFiOnly(focusCell = null) {
+    if (this.minProviderIntervalMs >= 100) {
+      const tCheck = Date.now();
+      const waitFi = tCheck >= (this.adsbFiBackoffUntilMs || 0)
+        ? Math.max(0, this.minProviderIntervalMs + 35 - (tCheck - this.lastAdsbFiCallMs))
+        : 0;
+      if (waitFi > 0 && waitFi <= 1650) {
+        await new Promise((r) => setTimeout(r, waitFi));
+      }
+    }
+    const nowStart = Date.now();
+    if (nowStart < (this.adsbFiBackoffUntilMs || 0)) return 0;
+
+    const cellA = focusCell
+      ? focusCell
+      : (this.priorityQueue.length > 0
+        ? this.priorityQueue.shift()
+        : this._nextScheduledHarvestCell());
+    if (!cellA) return 0;
+
+    const resFi = await this.fetchAdsbFi(cellA.lat, cellA.lon, 250);
+    const now = Date.now();
+    if (resFi.ok) {
+      const isOceanicCell = Boolean(cellA.oceanicCorridor || cellA.gateway);
+      this._mergeIntoHubCache(resFi.flights, { oceanicCell: isOceanicCell });
+      if (cellA.id) {
+        if (cellA.oceanicCorridor) {
+          this.scannedOceanicCorridors.add(cellA.id);
+        } else {
+          this.scannedCells.add(cellA.id);
+          if (resFi.flights.length >= 3) {
+            const cov = { lat: cellA.lat, lon: cellA.lon, count: resFi.flights.length, updatedAt: now };
+            if (typeof cellA.maskRadiusKm === 'number' && cellA.maskRadiusKm > 0) cov.radiusKm = cellA.maskRadiusKm;
+            this.activeHubCoverage.set(cellA.id, cov);
+          }
+        }
+      }
+      return resFi.flights.length;
+    }
+    if (!resFi.skipped && cellA.id && this.priorityQueue.length < 8) {
+      if (!this.priorityQueue.some((c) => c.id === cellA.id)) {
+        this.priorityQueue.push({ ...cellA, _priority: true });
+      }
+    }
+    return 0;
+  }
+
+  async _fetchAdsbLolGlobalPath(pathSuffix, timeoutMs = 8000) {
+    const now = Date.now();
+    if (now < this.adsbLolBackoffUntilMs) {
+      return { ok: false, skipped: true, source: 'adsblol', error: 'adsb.lol 429 백오프 대기 중', flights: [] };
+    }
+    if (now - this.lastAdsbLolCallMs < this.minAdsbLolIntervalMs) {
+      return { ok: false, skipped: true, source: 'adsblol', error: 'adsb.lol 전역 속도 제한', flights: [] };
+    }
+    this.lastAdsbLolCallMs = now;
+    this.upstreamCallCounts.adsblol++;
+
+    try {
+      const res = await fetch(`${ADSBLOL_BASE_URL}${pathSuffix}`, {
+        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!res.ok) {
+        const msg = `adsb.lol HTTP ${res.status}`;
+        if (res.status === 429 || res.status === 403) {
+          this.adsbLolBackoffUntilMs = Date.now() + this._computeBackoffMs(res, 60_000);
+        }
+        this.diagnostics.adsblol = { status: `HTTP ${res.status}`, count: 0, error: msg, at: new Date().toISOString() };
+        return { ok: false, source: 'adsblol', error: msg, flights: [] };
+      }
+
+      const data = await res.json();
+      const list = Array.isArray(data?.ac) ? data.ac : (Array.isArray(data?.aircraft) ? data.aircraft : []);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const flights = [];
+      for (let i = 0; i < list.length; i++) {
+        const f = parseAdsbFiAircraft(list[i], nowSec, 'adsblol');
+        if (f && !f.onGround) flights.push(f);
+      }
+
+      this.diagnostics.adsblol = { status: 'HTTP 200', count: flights.length, error: null, at: new Date().toISOString() };
+      return { ok: true, source: 'adsblol', updatedAt: Date.now(), totalRaw: flights.length, flights };
+    } catch (err) {
+      const msg = err?.message || 'adsb.lol 글로벌 조회 실패';
+      this.diagnostics.adsblol = { status: 'ERROR', count: 0, error: msg, at: new Date().toISOString() };
+      return { ok: false, source: 'adsblol', error: msg, flights: [] };
+    } finally {
+      if (this.minProviderIntervalMs >= 100) {
+        this.lastAdsbLolCallMs = Date.now();
+      }
+    }
+  }
+
+  async fetchOneFleetTypeGroup() {
+    if (GLOBAL_FLEET_TYPE_GROUPS.length === 0) return { ok: false, skipped: true, count: 0 };
+    const idx = this.fleetTypeCursor % GLOBAL_FLEET_TYPE_GROUPS.length;
+    const csv = GLOBAL_FLEET_TYPE_GROUPS[idx];
+    const res = await this._fetchAdsbLolGlobalPath(`/type/${csv}`, 8500);
+    if (res.ok) {
+      this.fleetTypeCursor = (idx + 1) % GLOBAL_FLEET_TYPE_GROUPS.length;
+      this.upstreamCallCounts.fleetTypes++;
+      if (res.flights.length > 0) {
+        this._mergeIntoHubCache(res.flights);
+      }
+      this.fleetGroupsCompletedInCycle++;
+      if (this.fleetGroupsCompletedInCycle >= GLOBAL_FLEET_TYPE_GROUPS.length) {
+        this.lastFleetSweepFullMs = Date.now();
+        this.fleetGroupsCompletedInCycle = 0;
+      }
+      return { ok: true, groupIndex: idx, count: res.flights.length };
+    }
+    return { ok: false, skipped: Boolean(res.skipped), groupIndex: idx, count: 0, error: res.error };
+  }
+
+  async _fetchLaddAndPiaFeeds() {
+    let total = 0;
+    const cushionMs = this.minProviderIntervalMs >= 100 ? 35 : 0;
+    for (const suffix of ['/ladd', '/pia']) {
+      if (Date.now() < (this.adsbLolBackoffUntilMs || 0)) break;
+      const waitMs = this.minAdsbLolIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
+      if (waitMs > 0 && waitMs <= 2400) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      const res = await this._fetchAdsbLolGlobalPath(suffix, 7000);
+      if (res.ok) {
+        this.upstreamCallCounts.laddPia++;
+        if (res.flights.length > 0) {
+          this._mergeIntoHubCache(res.flights);
+          total += res.flights.length;
+        }
+      }
+    }
+    this.lastLaddPiaMs = Date.now();
+    return total;
+  }
+
+  async fetchGlobalFleetTypesBatch({ groups = 2, includeLaddPia = true } = {}) {
+    const count = Math.max(1, Math.min(GLOBAL_FLEET_TYPE_GROUPS.length, Number(groups) || 1));
+    const cushionMs = this.minProviderIntervalMs >= 100 ? 35 : 0;
+    let totalHarvested = 0;
+    let groupsCompleted = 0;
+
+    for (let i = 0; i < count; i++) {
+      if (Date.now() < (this.adsbLolBackoffUntilMs || 0)) break;
+      const waitMs = this.minAdsbLolIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
+      if (waitMs > 0 && waitMs <= 2400) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      const res = await this.fetchOneFleetTypeGroup();
+      if (res.ok) {
+        totalHarvested += res.count;
+        groupsCompleted++;
+      } else if (!res.skipped) {
+        break;
+      }
+    }
+
+    let laddPiaCount = 0;
+    if (includeLaddPia && Date.now() - this.lastLaddPiaMs >= 90_000 && Date.now() >= (this.adsbLolBackoffUntilMs || 0)) {
+      laddPiaCount = await this._fetchLaddAndPiaFeeds();
+      totalHarvested += laddPiaCount;
+    }
+
+    return {
+      ok: groupsCompleted > 0 || laddPiaCount > 0,
+      groupsCompleted,
+      laddPiaCount,
+      totalHarvested,
+      hubCount: this.hubFlights.size
+    };
+  }
+
+  /**
+   * Merge global OpenSky Network state vectors (or pre-parsed flights) into the shared hubFlights union.
+   * Preserves rich adsb.fi/adsb.lol aircraft metadata while adding OpenSky-exclusive receivers worldwide.
+   */
+  ingestOpenSkyStates(rawStates, updatedAtMs = Date.now()) {
+    if (!Array.isArray(rawStates) || rawStates.length === 0) {
+      return { ingested: 0, totalHubFlights: this.hubFlights.size };
+    }
+    const stampMs = Number.isFinite(Number(updatedAtMs)) ? Number(updatedAtMs) : Date.now();
+    const nowSec = Math.floor(stampMs / 1000);
+    const observed = [];
+    let ingested = 0;
+
+    for (let i = 0; i < rawStates.length; i++) {
+      const item = rawStates[i];
+      const flight = Array.isArray(item)
+        ? parseOpenSkyStateVector(item, nowSec)
+        : (item && typeof item === 'object' && item.icao24 ? item : null);
+      if (!flight || flight.onGround || !Number.isFinite(flight.lat) || !Number.isFinite(flight.lon)) {
+        continue;
+      }
+
+      const existing = this.hubFlights.get(flight.icao24);
+      if (existing && existing.flight) {
+        const ef = existing.flight;
+        const incomingNewer = (flight.lastContact || 0) > (ef.lastContact || 0) ||
+          (stampMs - existing.fetchedAt > 25_000);
+        if (incomingNewer) {
+          const merged = {
+            ...ef,
+            lat: flight.lat,
+            lon: flight.lon,
+            altitudeM: flight.altitudeM,
+            altitudeFt: flight.altitudeFt,
+            speedMs: flight.speedMs,
+            speedKts: flight.speedKts,
+            speedKmh: flight.speedKmh,
+            heading: flight.heading,
+            verticalRateMs: flight.verticalRateMs,
+            verticalRateFpm: flight.verticalRateFpm,
+            lastContact: Math.max(ef.lastContact || 0, flight.lastContact || 0)
+          };
+          if ((!ef.callsign || ef.callsign === ef.icao24.toUpperCase()) && flight.callsign) {
+            merged.callsign = flight.callsign;
+          }
+          if ((!ef.squawk || ef.squawk === '----') && flight.squawk && flight.squawk !== '----') {
+            merged.squawk = flight.squawk;
+          }
+          this.hubFlights.set(flight.icao24, { flight: merged, fetchedAt: Math.max(existing.fetchedAt, stampMs) });
+          observed.push(merged);
+          ingested++;
+        }
+      } else {
+        this.hubFlights.set(flight.icao24, { flight, fetchedAt: stampMs });
+        observed.push(flight);
+        ingested++;
+      }
+    }
+
+    if (typeof this.onFlightsObserved === 'function' && observed.length > 0) {
+      this.onFlightsObserved(observed, stampMs);
+    }
+    this.openSkyIngestedCount = ingested;
+    this.lastOpenSkyIngestAt = new Date(stampMs).toISOString();
+    return { ingested, totalHubFlights: this.hubFlights.size };
+  }
+
   async tryAcquireHarvestLease(ttlSec = this.harvestLeaseTtlSec) {
     if (!this.serverless || !this.upstashUrl || !this.upstashToken) return true;
     try {
@@ -1438,9 +1756,10 @@ export class LiveAdsbClient {
   /**
    * Bounded request-driven global ADS-B harvest for serverless runtimes (Vercel Fluid Compute).
    * Coalesces concurrent requests so visitor traffic never multiplies upstream API calls,
+   * interleaves planet-wide fleet-type sweeps with 155-hub geographic scans,
    * and checkpoints incremental snapshots to Redis every 4 pairs during multi-continent sweeps.
    */
-  async harvestServerlessBatch({ lat = null, lon = null, pairs = 2, includeSpecial = false, bypassLease = false } = {}) {
+  async harvestServerlessBatch({ lat = null, lon = null, pairs = 2, includeSpecial = false, includeFleetTypes = false, bypassLease = false } = {}) {
     if (this.inFlightServerlessBatch) return this.inFlightServerlessBatch;
     const count = Math.max(1, Math.min(24, Number(pairs) || 1));
 
@@ -1454,6 +1773,7 @@ export class LiveAdsbClient {
           return {
             pairsCompleted: 0,
             totalHarvested: 0,
+            fleetGroupsCompleted: 0,
             hubCount: this.hubFlights.size,
             leasedByOther: true
           };
@@ -1462,6 +1782,7 @@ export class LiveAdsbClient {
 
       let totalHarvested = 0;
       let pairsCompleted = 0;
+      let fleetGroupsCompleted = 0;
       const hasValidCoords = lat !== null && lon !== null && Number.isFinite(Number(lat)) && Number.isFinite(Number(lon));
       const includeFocus = hasValidCoords &&
         (Date.now() - this.lastFocusQuery.at >= 12_000 ||
@@ -1478,7 +1799,22 @@ export class LiveAdsbClient {
 
       for (let i = 0; i < count; i++) {
         const focusCell = i === 0 && includeFocus ? { lat: Number(lat), lon: Number(lon), _priority: true } : null;
-        totalHarvested += await this._harvestOnePair(focusCell);
+        const nowTick = Date.now();
+        const shouldSweepFleet = includeFleetTypes &&
+          (nowTick - this.lastFleetSweepFullMs >= 45_000) &&
+          nowTick >= (this.adsbLolBackoffUntilMs || 0) &&
+          (this.lastAdsbLolCallMs === 0 || nowTick - this.lastAdsbLolCallMs >= this.minAdsbLolIntervalMs);
+
+        if (shouldSweepFleet) {
+          const [fiCount, fleetRes] = await Promise.all([
+            this._harvestAdsbFiOnly(focusCell),
+            this.fetchOneFleetTypeGroup()
+          ]);
+          totalHarvested += fiCount + (fleetRes?.count || 0);
+          if (fleetRes?.ok) fleetGroupsCompleted++;
+        } else {
+          totalHarvested += await this._harvestOnePair(focusCell);
+        }
         pairsCompleted++;
 
         if (i < count - 1) {
@@ -1496,13 +1832,17 @@ export class LiveAdsbClient {
         }
       }
 
+      if (includeFleetTypes && Date.now() - this.lastLaddPiaMs >= 90_000 && Date.now() >= (this.adsbLolBackoffUntilMs || 0)) {
+        totalHarvested += await this._fetchLaddAndPiaFeeds().catch(() => 0);
+      }
+
       if (includeSpecial) {
         await this.fetchGlobalSpecialFeeds().catch(() => {});
       }
 
       this.needsImmediateRefresh = false;
       this.lastServerlessHarvestMs = Date.now();
-      return { pairsCompleted, totalHarvested, hubCount: this.hubFlights.size, leasedByOther: false };
+      return { pairsCompleted, totalHarvested, fleetGroupsCompleted, hubCount: this.hubFlights.size, leasedByOther: false };
     })().finally(() => {
       this.inFlightServerlessBatch = null;
     });
@@ -1625,7 +1965,7 @@ export class LiveAdsbClient {
       this.fetchOpenSky().catch(() => {});
     }
 
-    // Global mode priority 3: 103-cell shared planetary cache (ZERO per-visitor upstream spikes!)
+    // Global mode priority 3: 155-cell + planet-wide fleet-type shared cache (ZERO per-visitor upstream spikes!)
     let backgroundScheduled = false;
     if (this.serverless) {
       const runBgBatch = (pairs, includeFocusCoords = false) => {
@@ -1635,7 +1975,8 @@ export class LiveAdsbClient {
           lat: includeFocusCoords ? lat : null,
           lon: includeFocusCoords ? lon : null,
           pairs,
-          includeSpecial: wantSpecial
+          includeSpecial: wantSpecial,
+          includeFleetTypes: this.minProviderIntervalMs >= 100
         });
         if (typeof scheduleBackground === 'function') {
           scheduleBackground(task);
@@ -1840,6 +2181,7 @@ export class LiveAdsbClient {
       savedAt: nowMs,
       hubCursor: this.hubCursor % GLOBAL_LIVE_HUBS.length,
       oceanicCursor: OCEANIC_CORRIDOR_HUBS.length > 0 ? (this.oceanicCursor % OCEANIC_CORRIDOR_HUBS.length) : 0,
+      fleetTypeCursor: GLOBAL_FLEET_TYPE_GROUPS.length > 0 ? (this.fleetTypeCursor % GLOBAL_FLEET_TYPE_GROUPS.length) : 0,
       scannedCells: Array.from(this.scannedCells),
       scannedOceanicCorridors: Array.from(this.scannedOceanicCorridors),
       activeHubs: hubs,
@@ -1848,7 +2190,7 @@ export class LiveAdsbClient {
   }
 
   /**
-   * Restore recent live flights (both v1 object format and v2 compact 15,000-flight tuple format),
+   * Restore recent live flights (v1 object, v2 compact tuple, and v3 gz:-compressed 25,000-flight format),
    * active terrestrial coverage hubs, and scan cursors immediately on boot.
    */
   importLiveState(data, nowMs = Date.now(), { mergeOnly = false } = {}) {
@@ -1950,6 +2292,9 @@ export class LiveAdsbClient {
     if (Number.isInteger(data.oceanicCursor) && data.oceanicCursor >= 0 && OCEANIC_CORRIDOR_HUBS.length > 0) {
       this.oceanicCursor = data.oceanicCursor % OCEANIC_CORRIDOR_HUBS.length;
     }
+    if (Number.isInteger(data.fleetTypeCursor) && data.fleetTypeCursor >= 0 && GLOBAL_FLEET_TYPE_GROUPS.length > 0) {
+      this.fleetTypeCursor = data.fleetTypeCursor % GLOBAL_FLEET_TYPE_GROUPS.length;
+    }
     if (!mergeOnly) {
       this.warmRestoredCount = restored;
     }
@@ -1966,7 +2311,10 @@ export class LiveAdsbClient {
         if (res.ok) {
           const json = await res.json();
           if (typeof json?.result === 'string' && json.result.length > 2) {
-            const n = this.importLiveState(JSON.parse(json.result), Date.now(), { mergeOnly });
+            const rawJson = json.result.startsWith('gz:')
+              ? zlib.gunzipSync(Buffer.from(json.result.slice(3), 'base64')).toString('utf8')
+              : json.result;
+            const n = this.importLiveState(JSON.parse(rawJson), Date.now(), { mergeOnly });
             if (n > 0) return n;
           }
         }
@@ -2018,23 +2366,24 @@ export class LiveAdsbClient {
 
     if (this.upstashUrl && this.upstashToken) {
       try {
-        // Compact v2 tuple serialization fits 12,000-15,000 global flights in ~750 KB (< Upstash 1 MB limit)
+        // Gzip-Base64 compact tuple serialization fits 25,000+ global flights in ~300-450 KB (< Upstash 1 MB limit)
         let rows = payload.flights.map((item) => this._encodeWarmStartRow(item, payload.savedAt));
         const buildRedisBody = (rowList) => JSON.stringify({
           version: 2,
           savedAt: payload.savedAt,
           hubCursor: payload.hubCursor,
           oceanicCursor: payload.oceanicCursor,
+          fleetTypeCursor: payload.fleetTypeCursor,
           scannedCells: payload.scannedCells,
           scannedOceanicCorridors: payload.scannedOceanicCorridors,
           activeHubs: payload.activeHubs,
           rows: rowList
         });
-        let serializedRedis = buildRedisBody(rows);
-        if (serializedRedis.length > 880_000) {
-          const target = Math.max(1000, Math.floor((rows.length * 820_000) / serializedRedis.length));
+        let redisValue = `gz:${zlib.gzipSync(Buffer.from(buildRedisBody(rows), 'utf8'), { level: 6 }).toString('base64')}`;
+        if (redisValue.length > 880_000) {
+          const target = Math.max(1000, Math.floor((rows.length * 800_000) / redisValue.length));
           rows = this.sampleEvenly(rows, target);
-          serializedRedis = buildRedisBody(rows);
+          redisValue = `gz:${zlib.gzipSync(Buffer.from(buildRedisBody(rows), 'utf8'), { level: 6 }).toString('base64')}`;
         }
 
         const res = await fetch(this.upstashUrl.replace(/\/$/, ''), {
@@ -2043,7 +2392,7 @@ export class LiveAdsbClient {
             Authorization: `Bearer ${this.upstashToken}`,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify(['SET', UPSTASH_WARMSTART_KEY, serializedRedis, 'EX', this.warmStartRedisTtlSec]),
+          body: JSON.stringify(['SET', UPSTASH_WARMSTART_KEY, redisValue, 'EX', this.warmStartRedisTtlSec]),
           signal: AbortSignal.timeout(5000)
         });
         if (res.ok) saved = true;
@@ -2265,6 +2614,7 @@ export class LiveAdsbClient {
       this.specialFeedBusy = true;
       try {
         await this.fetchGlobalSpecialFeeds();
+        await this.fetchGlobalFleetTypesBatch({ groups: 2, includeLaddPia: true }).catch(() => {});
       } finally {
         this.specialFeedBusy = false;
       }
@@ -2300,6 +2650,15 @@ export class LiveAdsbClient {
       oceanicCorridors: {
         completed: this.scannedOceanicCorridors.size,
         total: OCEANIC_CORRIDOR_HUBS.length
+      },
+      fleetTypeSweep: {
+        cursor: this.fleetTypeCursor,
+        totalGroups: GLOBAL_FLEET_TYPE_GROUPS.length,
+        lastFullSweepAt: this.lastFleetSweepFullMs ? new Date(this.lastFleetSweepFullMs).toISOString() : null
+      },
+      openSkyUnion: {
+        lastIngestedCount: this.openSkyIngestedCount,
+        lastIngestAt: this.lastOpenSkyIngestAt
       },
       specialFeeds: { ...this.specialFeeds },
       warmStart: {

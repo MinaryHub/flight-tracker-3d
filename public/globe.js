@@ -2102,7 +2102,7 @@ export class Globe3D {
     if (count === 0) return;
 
     const dense = count > 700;
-    const densityScale = count > 3200 ? 0.65 : (count > 1800 ? 0.72 : (count > 900 ? 0.85 : 1));
+    const densityScale = count > 6000 ? 0.54 : (count > 3200 ? 0.64 : (count > 1800 ? 0.72 : (count > 900 ? 0.85 : 1)));
     const baseSize = Math.min(16.0, (4.4 + Math.log2(Math.max(1, this.zoom)) * 2.15) * densityScale);
     const bounds = { minX: 6, minY: 6, maxX: this.width - 6, maxY: this.height - 6 };
     const maxAmbientTags = this.zoom >= 10 ? 50 : (this.zoom >= 5.5 ? 34 : (this.zoom >= 4.2 ? 24 : 14));
@@ -2329,7 +2329,7 @@ export class Globe3D {
       // Size- & purpose-specific aircraft icon silhouette
       const iconMeta = flight._iconMeta || (flight._iconMeta = classifyAircraftIcon(flight));
       const kind = iconMeta.kind;
-      const useFastLod = count > 2200 && this.zoom < 1.55 && !isSelected && !isHovered && !isEmergency && !isTakeoffClimb;
+      const useFastLod = ((count > 5000 && this.zoom < 1.95) || (count > 2200 && this.zoom < 1.55)) && !isSelected && !isHovered && !isEmergency && !isTakeoffClimb;
       const roleScale = (iconMeta.scale || 1.0) * (isTakeoffClimb && !isSelected ? 1.08 : 1.0);
       const s = (isSelected || isEmergency ? baseSize * 1.38 : isHovered ? baseSize * 1.22 : baseSize) * roleScale;
       const fillColor = isEmergency ? '#fca5a5' : (isSelected ? (isEstimated ? '#e9d5ff' : '#fef08a') : color);
