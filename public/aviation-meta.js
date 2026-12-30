@@ -638,7 +638,6 @@ export function encodeFlightCompactRow(f) {
   const flags =
     (f.onGround === true ? 1 : 0) |
     (f.isMilitary === true ? 2 : 0) |
-    (f.estimated === true ? 4 : 0) |
     (f.oceanicContact === true ? 8 : 0);
 
   let extra = null;
@@ -658,12 +657,6 @@ export function encodeFlightCompactRow(f) {
   if (Array.isArray(f.originCoords) && f.originCoords.length === 2) putExtra('o0', f.originCoords);
   if (Array.isArray(f.destCoords) && f.destCoords.length === 2) putExtra('d0', f.destCoords);
   if (f.progress != null) putExtra('pr', Number(Number(f.progress).toFixed(3)));
-  if (f.estimated === true) {
-    if (f.estimateBasis) putExtra('eb', f.estimateBasis);
-    if (f.estimatedAgeSec != null) putExtra('ea', f.estimatedAgeSec);
-    if (f.lastLiveLat != null && f.lastLiveLon != null) putExtra('ll', [f.lastLiveLat, f.lastLiveLon]);
-    if (f.lastLiveAt != null) putExtra('la', f.lastLiveAt);
-  }
 
   const row = [
     icao,
@@ -737,16 +730,6 @@ export function decodeFlightCompactRow(row) {
   if (row[16]) out.origin = String(row[16]);
   if (row[17]) out.destination = String(row[17]);
 
-  if (flags & 4) {
-    out.estimated = true;
-    if (extra?.eb) out.estimateBasis = extra.eb;
-    if (extra?.ea != null) out.estimatedAgeSec = extra.ea;
-    if (Array.isArray(extra?.ll) && extra.ll.length === 2) {
-      out.lastLiveLat = extra.ll[0];
-      out.lastLiveLon = extra.ll[1];
-    }
-    if (extra?.la != null) out.lastLiveAt = extra.la;
-  }
   if (extra) {
     if (extra.c) out.category = extra.c;
     if (extra.em) out.emergency = extra.em;

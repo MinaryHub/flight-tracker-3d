@@ -3,14 +3,13 @@ import assert from 'node:assert/strict';
 import {
   parseOpenSkyStateVector,
   parseAdsbFiAircraft,
-  deadReckonFlight,
+  haversineKm,
   LiveAdsbClient,
   GLOBAL_LIVE_HUBS,
   OCEANIC_CORRIDOR_HUBS,
   GLOBAL_FLEET_TYPE_GROUPS
 } from '../src/opensky.js';
 import { AircraftEnrichmentService, parseAdsbDbResponse, parseHexDbRoute } from '../src/enrichment.js';
-import { OceanicEstimator, advanceAlongGreatCircle, isInsideCoverage, isOverOpenOcean, haversineKm } from '../src/oceanic-estimator.js';
 import {
   resolveAircraftCountry,
   decodeCallsign,
@@ -254,20 +253,32 @@ test('parseAdsbDbResponse extracts aircraft metadata and origin/destination flig
   assert.equal(parsed.flightroute.destination.lon, -73.7789);
 });
 
-test('deadReckonFlight advances airborne aircraft position along true track', () => {
-  const base = {
-    lat: 37.0,
-    lon: 127.0,
-    altitudeM: 10000,
-    altitudeFt: 32808,
-    speedMs: 250,
-    heading: 90,
-    verticalRateMs: 0,
-    onGround: false
-  };
-  const next = deadReckonFlight(base, 10);
-  assert.ok(next.lon > base.lon, 'Expected eastward motion to increase longitude');
-  assert.ok(Math.abs(next.lat - base.lat) < 0.05);
+test('LiveAdsbClient._getHubSnapshot preserves exact unaltered transponder coordinates with zero dead-reckoning', () => {
+  const client = new LiveAdsbClient({ serverless: true, hubRetentionMs: 600_000, oceanicRetentionMs: 25 * 60_000 });
+  const now = Date.now();
+  client.hubFlights.set('71be20', {
+    fetchedAt: now - 120_000,
+    flight: {
+      icao24: '71be20',
+      callsign: 'KAL081',
+      lat: 37.1234,
+      lon: 127.5678,
+      altitudeM: 10000,
+      altitudeFt: 32808,
+      speedMs: 250,
+      speedKts: 486,
+      heading: 90,
+      verticalRateMs: 5,
+      verticalRateFpm: 984,
+      onGround: false
+    }
+  });
+  const snap = client._getHubSnapshot();
+  assert.equal(snap.length, 1);
+  assert.equal(snap[0].lat, 37.1234);
+  assert.equal(snap[0].lon, 127.5678);
+  assert.equal(snap[0].altitudeFt, 32808);
+  assert.equal(snap[0].altitudeM, 10000);
 });
 
 test('HTTP server serves live-only flights, detail, enrichment, search, airports, and never fabricates simulated data on feed outage', async () => {
@@ -385,61 +396,13 @@ test('HTTP server serves live-only flights, detail, enrichment, search, airports
   }
 });
 
-test('advanceAlongGreatCircle projects oceanic flight accurately along curved North Pacific arc', () => {
-  // Tokyo (35.55, 139.78) -> Los Angeles (33.94, -118.41), advance 4000km
-  const step = advanceAlongGreatCircle(35.55, 139.78, 33.94, -118.41, 4000);
-  assert.equal(step.arrived, false);
-  // Great Circle curves northward into North Pacific (~45-48°N)
-  assert.ok(step.lat > 43, `Expected Great Circle to curve north (>43°N), got ${step.lat}`);
-  assert.ok(step.remainingKm > 4000 && step.remainingKm < 5500);
-});
+test('Pure-live mode: OceanicEstimator is removed, /api/flights never emits estimated aircraft, and UI has no estimation toggles', async () => {
+  const fs = await import('node:fs');
+  assert.equal(fs.existsSync(new URL('../src/oceanic-estimator.js', import.meta.url)), false, 'src/oceanic-estimator.js must be deleted');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /toggle-estimated/);
+  assert.doesNotMatch(html, /legend-estimated/);
 
-test('OceanicEstimator projects real coastal flight along resolved route and retires upon arrival or live re-acquisition', () => {
-  const estimator = new OceanicEstimator();
-  const t0 = 1_700_000_000_000;
-  const coastalFlight = {
-    icao24: '71bf99',
-    callsign: 'KAL017',
-    lat: 36.2,
-    lon: 141.5,
-    altitudeFt: 35000,
-    speedKts: 490,
-    speedKmh: 907,
-    heading: 55, // Northeast toward North Pacific Great Circle -> LAX
-    onGround: false
-  };
-
-  estimator.observeLiveFlights([coastalFlight], t0);
-  // Pre-seed resolved route ICN -> LAX
-  const anchor = estimator.anchors.get('71bf99');
-  anchor.routeState = 'resolved';
-  anchor.route = {
-    callsignIata: 'KE17',
-    airline: { name: 'Korean Air' },
-    origin: { iata: 'ICN', lat: 37.4691, lon: 126.4505 },
-    destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
-  };
-
-  // While still in live ADS-B set, must NOT emit duplicate estimated plane
-  assert.equal(estimator.getEstimatedFlights(new Set(['71bf99']), t0 + 3600_000).length, 0);
-
-  // 2 hours after leaving Japanese coastal ADS-B coverage -> projected along Great Circle over Pacific
-  const est = estimator.getEstimatedFlights(new Set(), t0 + 2 * 3600_000);
-  assert.equal(est.length, 1);
-  assert.equal(est[0].estimated, true);
-  assert.equal(est[0].estimateBasis, 'route');
-  assert.equal(est[0].origin, 'ICN');
-  assert.equal(est[0].destination, 'LAX');
-  assert.equal(est[0].iataFlight, 'KE17');
-  assert.ok(est[0].lat > 40, `Expected North Pacific Great Circle arc latitude > 40°N, got ${est[0].lat}`);
-
-  // 12 hours later (past destination arrival) -> retired cleanly
-  const retired = estimator.getEstimatedFlights(new Set(), t0 + 12 * 3600_000);
-  assert.equal(retired.length, 0);
-  estimator.stop();
-});
-
-test('HTTP /api/flights?estimated=1 returns live + estimated oceanic aircraft while ?estimated=0 returns live only', async () => {
   const liveFlight = {
     icao24: '71be20',
     callsign: 'KAL081',
@@ -460,47 +423,27 @@ test('HTTP /api/flights?estimated=1 returns live + estimated oceanic aircraft wh
       return { authenticated: false };
     }
   };
-  const estimator = new OceanicEstimator();
-  const pastMs = Date.now() - 15 * 60 * 1000;
-  estimator.observeLiveFlights([{
-    icao24: '86d5e0',
-    callsign: 'JAL062',
-    lat: 35.8,
-    lon: 141.2,
-    altitudeFt: 36000,
-    speedKts: 500,
-    speedKmh: 926,
-    heading: 58,
-    onGround: false
-  }], pastMs);
-  const anchor = estimator.anchors.get('86d5e0');
-  anchor.routeState = 'resolved';
-  anchor.route = {
-    callsignIata: 'JL62',
-    origin: { iata: 'NRT', lat: 35.772, lon: 140.3929 },
-    destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
-  };
 
-  const server = createAppServer({ adsbClient: mockAdsbClient, oceanicEstimator: estimator });
+  const server = createAppServer({ adsbClient: mockAdsbClient });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    const liveOnly = await (await fetch(`${baseUrl}/api/flights?estimated=0`)).json();
-    assert.equal(liveOnly.liveCount, 1);
-    assert.equal(liveOnly.estimatedCount, 0);
-    assert.equal(liveOnly.flights.length, 1);
+    const plain = await (await fetch(`${baseUrl}/api/flights`)).json();
+    assert.equal(plain.liveCount, 1);
+    assert.equal(plain.estimatedCount, 0);
+    assert.equal(plain.flights.length, 1);
+    assert.equal(plain.flights.some((f) => f.estimated), false);
 
-    const withEst = await (await fetch(`${baseUrl}/api/flights?estimated=1`)).json();
-    assert.equal(withEst.liveCount, 1);
-    assert.equal(withEst.estimatedCount, 1);
-    assert.equal(withEst.flights.length, 2);
-    const estPlane = withEst.flights.find((f) => f.estimated);
-    assert.ok(estPlane);
-    assert.equal(estPlane.callsign, 'JAL062');
-    assert.equal(estPlane.origin, 'NRT');
-    assert.equal(estPlane.destination, 'LAX');
+    // Even if a legacy client passes ?estimated=1, server strictly returns pure-live flights only
+    const legacyParam = await (await fetch(`${baseUrl}/api/flights?estimated=1`)).json();
+    assert.equal(legacyParam.liveCount, 1);
+    assert.equal(legacyParam.estimatedCount, 0);
+    assert.equal(legacyParam.flights.length, 1);
+    assert.equal(legacyParam.flights.some((f) => f.estimated), false);
+    assert.equal(legacyParam.flights[0].lat, 37.46);
+    assert.equal(legacyParam.flights[0].lon, 126.44);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -578,106 +521,6 @@ test('HTTP server coalesces concurrent /api/flights requests via snapshot cache,
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
-});
-
-test('OceanicEstimator exports and restores persisted anchors cleanly across server restarts', () => {
-  const t0 = 1_700_000_000_000;
-  const estA = new OceanicEstimator();
-  estA.observeLiveFlights([{
-    icao24: '71bf88',
-    callsign: 'KAL011',
-    aircraftType: 'A388',
-    lat: 36.0,
-    lon: 141.0,
-    altitudeFt: 37000,
-    speedKts: 500,
-    speedKmh: 926,
-    heading: 58,
-    onGround: false
-  }], t0);
-  const anchor = estA.anchors.get('71bf88');
-  anchor.routeState = 'resolved';
-  anchor.route = {
-    callsignIata: 'KE11',
-    origin: { iata: 'ICN', lat: 37.4691, lon: 126.4505 },
-    destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
-  };
-
-  const exported = estA.exportState(t0 + 600_000);
-  assert.equal(exported.entries.length, 1);
-
-  const estB = new OceanicEstimator();
-  const restoredCount = estB.importState(exported, t0 + 3600_000);
-  assert.equal(restoredCount, 1);
-  const projected = estB.getEstimatedFlights(new Set(), t0 + 2 * 3600_000);
-  assert.equal(projected.length, 1);
-  assert.equal(projected[0].origin, 'ICN');
-  assert.equal(projected[0].destination, 'LAX');
-  assert.equal(projected[0].lastLiveLat, 36.0);
-  assert.equal(projected[0].lastLiveLon, 141.0);
-  estA.stop();
-  estB.stop();
-});
-
-test('OceanicEstimator suppresses inland estimates inside active terrestrial coverage while keeping mid-ocean flights', () => {
-  const t0 = 1_700_000_000_000;
-  const est = new OceanicEstimator();
-  const activeHubs = [
-    { id: 'EU-PAR', lat: 48.8, lon: 2.3 },
-    { id: 'EU-FRA', lat: 50.1, lon: 8.6 },
-    { id: 'EA-TYO', lat: 35.6, lon: 139.8 }
-  ];
-
-  // Inland European short-haul jet (still inside EU-PAR/EU-FRA terrestrial coverage)
-  // vs transpacific widebody already far into North Pacific (outside activeHubs)
-  est.observeLiveFlights([
-    {
-      icao24: '39a111',
-      callsign: 'AFR17ET',
-      aircraftType: 'A20N',
-      lat: 48.9,
-      lon: 2.5,
-      altitudeFt: 32000,
-      speedKts: 430,
-      speedKmh: 796,
-      heading: 75,
-      onGround: false
-    },
-    {
-      icao24: '71bf77',
-      callsign: 'KAL017',
-      aircraftType: 'B77W',
-      lat: 36.2,
-      lon: 141.5,
-      altitudeFt: 35000,
-      speedKts: 490,
-      speedKmh: 907,
-      heading: 55,
-      onGround: false
-    }
-  ], t0);
-
-  const pacAnchor = est.anchors.get('71bf77');
-  pacAnchor.routeState = 'resolved';
-  pacAnchor.route = {
-    callsignIata: 'KE17',
-    origin: { iata: 'ICN', lat: 37.4691, lon: 126.4505 },
-    destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
-  };
-
-  assert.equal(isInsideCoverage(49.1, 3.8, activeHubs), true);
-  assert.equal(isInsideCoverage(45.0, 175.0, activeHubs), false);
-
-  // 15 minutes later: AFR17ET is ~200 km east of Paris (inside EU-PAR/EU-FRA coverage -> suppressed),
-  // while KAL017 is ~226 km northeast into open Pacific (outside EA-TYO 370km radius -> wait, 2h later definitely outside)
-  const estAt2h = est.getEstimatedFlights(new Set(), t0 + 2 * 3600_000, activeHubs);
-  assert.equal(estAt2h.length, 1);
-  assert.equal(estAt2h[0].icao24, '71bf77');
-
-  // At 8 minutes later: AFR17ET is still inside European coverage -> suppressed!
-  const estAt8m = est.getEstimatedFlights(new Set(), t0 + 8 * 60_000, activeHubs);
-  assert.equal(estAt8m.some((f) => f.icao24 === '39a111'), false);
-  est.stop();
 });
 
 test('HTTP server serves /api/weather/metar with IATA->ICAO resolution, caching, and CORS headers', async () => {
@@ -995,19 +838,10 @@ test('Vercel serverless handler normalizes rewrite URLs, hydrates once, and serv
       return { activeSource: 'adsb-global' };
     }
   };
-  const mockEstimator = {
-    async loadPersistedState() { return 5; },
-    async savePersistedState() { return true; },
-    async flushLookupsBatch() { return 2; },
-    observeLiveFlights() {},
-    getEstimatedFlights() { return []; },
-    getStats() { return { trackedAnchors: 5 }; }
-  };
 
   const { handler, close } = createRequestHandler({
     serverless: true,
-    adsbClient: mockAdsbClient,
-    oceanicEstimator: mockEstimator
+    adsbClient: mockAdsbClient
   });
 
   const invoke = (url) => new Promise((resolve) => {
@@ -1030,7 +864,7 @@ test('Vercel serverless handler normalizes rewrite URLs, hydrates once, and serv
     assert.equal(health.status, 200);
     assert.equal(health.json.status, 'ok');
     assert.equal(health.json.runtime, 'vercel-serverless');
-    assert.equal(health.json.oceanicAnchors, 5);
+    assert.equal(health.json.oceanicAnchors, undefined);
     assert.equal(hydrateCalls, 1);
 
     // Second call must NOT re-hydrate
@@ -1039,7 +873,6 @@ test('Vercel serverless handler normalizes rewrite URLs, hydrates once, and serv
     assert.equal(cron.json.ok, true);
     assert.equal(cron.json.runtime, 'vercel-serverless');
     assert.equal(cron.json.pairsCompleted, 3);
-    assert.equal(cron.json.routesResolved, 2);
     assert.equal(cron.json.persisted, true);
     assert.equal(hydrateCalls, 1);
     assert.equal(harvestPairsSeen, 3);
@@ -1821,54 +1654,6 @@ test('34. fetchViewportImmediate uses primary-with-failover and enforces global 
   }
 });
 
-test('35. Cold-start getCoverageMaskHubs masks inland anchors and maxHeadingEstimates caps heading-only tracks while keeping route estimates', () => {
-  const client = new LiveAdsbClient({ serverless: true });
-  // Early cold start: 0 scannedCells, 0 active hubs -> falls back to all 103 static hubs
-  const coldMask = client.getCoverageMaskHubs();
-  assert.ok(coldMask.length >= GLOBAL_LIVE_HUBS.length, `Expected >=${GLOBAL_LIVE_HUBS.length} fallback mask hubs, got ${coldMask.length}`);
-  assert.equal(isInsideCoverage(37.5, 127.0, coldMask), true, 'Expected Seoul to be masked during cold start');
-  assert.equal(isInsideCoverage(45.0, -165.0, coldMask), false, 'Expected mid-North Pacific to remain unmasked');
-
-  // Verify OceanicEstimator caps heading-only tracks (freshest kept) while preserving all resolved oceanic routes
-  const est = new OceanicEstimator();
-  const t0 = 1_700_000_000_000;
-  const seed = [];
-  for (let i = 0; i < 6; i++) {
-    seed.push({
-      icao24: `71cc0${i}`,
-      callsign: `TST0${i}`,
-      lat: 45.0 + i * 0.2,
-      lon: -165.0 + i * 0.2,
-      altitudeFt: 35000,
-      speedKts: 460,
-      speedKmh: 852,
-      heading: 90,
-      onGround: false
-    });
-  }
-  est.observeLiveFlights(seed, t0);
-  // Make index 5 older than 0..4, and give index 0 a resolved oceanic route
-  est.anchors.get('71cc00').routeState = 'resolved';
-  est.anchors.get('71cc00').route = {
-    callsignIata: 'KE17',
-    origin: { iata: 'ICN', lat: 37.4691, lon: 126.4505 },
-    destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
-  };
-  est.anchors.get('71cc00').flight.lat = 39.0;
-  est.anchors.get('71cc00').flight.lon = 155.0;
-  est.anchors.get('71cc00').flight.heading = 65;
-  est.anchors.get('71cc05').observedAtMs = t0 - 15 * 60_000;
-
-  const result = est.getEstimatedFlights(new Set(), t0 + 10 * 60_000, coldMask, { maxHeadingEstimates: 2 });
-  const routeOut = result.filter((f) => f.estimateBasis === 'route');
-  const headingOut = result.filter((f) => f.estimateBasis === 'heading');
-  assert.equal(routeOut.length, 1, 'Resolved oceanic route must never be capped');
-  assert.equal(routeOut[0].icao24, '71cc00');
-  assert.equal(headingOut.length, 2, 'Heading-only estimates must obey maxHeadingEstimates');
-  assert.equal(headingOut.some((f) => f.icao24 === '71cc05'), false, 'Oldest heading-only anchor should be dropped first');
-  est.stop();
-});
-
 test('36. /api/cron/harvest enforces CRON_SECRET auth, per-IP rate limit, and unauthenticated global cooldown', async () => {
   const mockAdsb = {
     async fetchLiveFlights() { return { ok: true, source: 'adsb-global', updatedAt: Date.now(), flights: [] }; },
@@ -2207,8 +1992,8 @@ test('42. Zoom-to-cursor camera solver locks geographic point under pointer and 
     'AAR102 · 8.4k↓'
   );
   assert.equal(
-    formatAtcTagLabel({ callsign: 'KAL081', iataFlight: 'KE81', altitudeFt: 35000, estimated: true }, 3.5),
-    '~KE81'
+    formatAtcTagLabel({ callsign: 'KAL081', iataFlight: 'KE81', altitudeFt: 35000 }, 3.5),
+    'KE81'
   );
   assert.equal(
     formatAtcTagLabel({ callsign: 'UAL901', squawk: '7700', altitudeFt: 18000 }, 3.5),
@@ -2362,10 +2147,10 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v11/);
+  assert.match(swJs, /aeroglobe-static-v12/);
 });
 
-test('46. OCEANIC_CORRIDOR_HUBS interleaving, 25-min Satcom ADS-C/HFDL retention, and 150km coastal gateway mask eliminate oceanic blind spots', async () => {
+test('46. OCEANIC_CORRIDOR_HUBS interleaving and 25-min Satcom ADS-C/HFDL pure-live retention preserve exact transponder coordinates', async () => {
   assert.equal(OCEANIC_CORRIDOR_HUBS.length, 22);
   const corridorIds = new Set(OCEANIC_CORRIDOR_HUBS.map((h) => h.id));
   assert.equal(corridorIds.size, 22);
@@ -2404,8 +2189,9 @@ test('46. OCEANIC_CORRIDOR_HUBS interleaving, 25-min Satcom ADS-C/HFDL retention
   const snap = client._getHubSnapshot();
   assert.equal(snap.some((f) => f.icao24 === '71bf77'), true, 'Satcom ADS-C aircraft must remain alive across 10-20m ping intervals');
   assert.equal(snap.some((f) => f.icao24 === 'a00111'), false, 'Stale inland terrestrial contact must expire at hubRetentionMs');
-  const movedSat = snap.find((f) => f.icao24 === '71bf77');
-  assert.ok(movedSat.lon !== satPlane.lon, 'Satcom ADS-C contact should dead-reckon forward smoothly');
+  const rawSat = snap.find((f) => f.icao24 === '71bf77');
+  assert.equal(rawSat.lat, satPlane.lat, 'Satcom ADS-C contact must preserve exact received latitude without dead-reckoning');
+  assert.equal(rawSat.lon, satPlane.lon, 'Satcom ADS-C contact must preserve exact received longitude without dead-reckoning');
 
   // Verify 6th scheduled harvest cell pulls from OCEANIC_CORRIDOR_HUBS without polluting activeHubCoverage
   const origFetch = globalThis.fetch;
@@ -2430,86 +2216,11 @@ test('46. OCEANIC_CORRIDOR_HUBS interleaving, 25-min Satcom ADS-C/HFDL retention
       await client._harvestOnePair();
     }
     assert.equal(client.scannedOceanicCorridors.has('OCN-NPAC-W'), true);
-    assert.equal(client.scannedCells.has('OCN-NPAC-W'), false, 'Oceanic corridors must not inflate 103-cell terrestrial counter');
-    assert.equal(client.activeHubCoverage.has('OCN-NPAC-W'), false, 'Mid-ocean corridor must never create a suppression mask');
+    assert.equal(client.scannedCells.has('OCN-NPAC-W'), false, 'Oceanic corridors must not inflate terrestrial hub counter');
+    assert.equal(client.activeHubCoverage.has('OCN-NPAC-W'), false, 'Mid-ocean corridor must never pollute terrestrial activeHubCoverage');
   } finally {
     globalThis.fetch = origFetch;
   }
-
-  // Coastal gateway 150km mask vs 370km mainland mask: 210km west of California gateway ('PAC-CA-W' at 35.5, -124.5) is UNMASKED
-  const coldMask = client.getCoverageMaskHubs();
-  assert.equal(isInsideCoverage(35.5, -127.0, coldMask), false, 'Expected 225km offshore from PAC-CA-W gateway to be unmasked for oceanic estimates');
-  assert.equal(isInsideCoverage(35.5, -124.8, coldMask), true, 'Expected 27km from PAC-CA-W receiver still inside live 150km mask');
-});
-
-test('47. isOverOpenOcean, all-fleet coastal-exit route pre-warming (including OpenSky/narrowbody), and 8h open-ocean unrouted tracking', async () => {
-  // Land vs open-ocean classifier verification
-  assert.equal(isOverOpenOcean(45.0, -165.0), true, 'Mid-North Pacific is open ocean');
-  assert.equal(isOverOpenOcean(53.0, -30.0), true, 'Mid-North Atlantic NAT-OTS is open ocean');
-  assert.equal(isOverOpenOcean(-15.0, 78.0), true, 'Central Indian Ocean is open ocean');
-  assert.equal(isOverOpenOcean(82.0, 160.0), true, 'High Arctic Ocean is open ocean');
-  assert.equal(isOverOpenOcean(39.0, -98.0), false, 'Continental US interior is land');
-  assert.equal(isOverOpenOcean(56.0, 92.0), false, 'Siberian interior is land');
-  assert.equal(isOverOpenOcean(23.0, 12.0), false, 'Saharan interior is land');
-  assert.equal(isOverOpenOcean(-75.0, 0.0), false, 'Antarctica is land');
-
-  // Verify OpenSky ('ADS-B' type) & narrowbody ('B38M') heading toward open ocean trigger route pre-warming
-  const lookedUp = [];
-  const mockEnrichment = {
-    peekCached(icao24) {
-      if (icao24 === 'a99999') {
-        return {
-          ok: true,
-          flightroute: {
-            callsignIata: 'HA11',
-            origin: { iata: 'SFO', lat: 37.6213, lon: -122.379 },
-            destination: { iata: 'HNL', lat: 21.3187, lon: -157.9224 }
-          }
-        };
-      }
-      return null;
-    },
-    async lookup(icao24, callsign) {
-      lookedUp.push(`${icao24}:${callsign}`);
-      return {
-        ok: true,
-        flightroute: {
-          callsignIata: 'UA32',
-          origin: { iata: 'NRT', lat: 35.772, lon: 140.3929 },
-          destination: { iata: 'LAX', lat: 33.9416, lon: -118.4085 }
-        }
-      };
-    }
-  };
-
-  const est = new OceanicEstimator({ serverless: true, enrichmentService: mockEnrichment });
-  const t0 = 1_700_000_000_000;
-  est.observeLiveFlights([
-    // 1) Cached in memory -> zero-queue synchronous route resolution!
-    { icao24: 'a99999', callsign: 'HAL011', aircraftType: 'ADS-B', lat: 36.8, lon: -123.2, altitudeFt: 32000, speedKts: 460, heading: 245, onGround: false },
-    // 2) OpenSky 'ADS-B' departing Tokyo coast eastward over Pacific -> must pre-warm!
-    { icao24: 'a11111', callsign: 'UAL032', aircraftType: 'ADS-B', lat: 35.7, lon: 140.9, altitudeFt: 24000, speedKts: 420, heading: 72, onGround: false },
-    // 3) Narrowbody B38M over Atlantic -> must pre-warm!
-    { icao24: 'a22222', callsign: 'ICE615', aircraftType: 'B38M', lat: 58.0, lon: -32.0, altitudeFt: 36000, speedKts: 455, heading: 255, onGround: false },
-    // 4) Unlisted cargo freighter over mid-Pacific (no route in DB) -> must survive > 4h over open ocean!
-    { icao24: 'a33333', callsign: 'N774CK', aircraftType: 'B744', lat: 43.0, lon: 158.0, altitudeFt: 35000, speedKts: 490, speedKmh: 907, heading: 78, onGround: false },
-    // 5) Unlisted flight over continental US interior -> must expire after 50 min!
-    { icao24: 'a44444', callsign: 'N123XX', aircraftType: 'C750', lat: 39.5, lon: -101.0, altitudeFt: 38000, speedKts: 440, speedKmh: 815, heading: 90, onGround: false }
-  ], t0);
-
-  assert.equal(est.anchors.get('a99999').routeState, 'resolved', 'Expected synchronous peekCached route resolution');
-  assert.equal(est.lookupQueue.length, 2, 'Expected both OpenSky ADS-B coastal exit and B38M oceanic jet to queue pre-warming');
-
-  const flushed = await est.flushLookupsBatch(5);
-  assert.equal(flushed, 2);
-  assert.equal(lookedUp.length, 2);
-  assert.equal(est.anchors.get('a11111').routeState, 'resolved');
-
-  // 3.5 hours later: unlisted mid-Pacific cargo jet is STILL tracked over open ocean, while inland unlisted jet expired at 50m!
-  const after3h5 = est.getEstimatedFlights(new Set(), t0 + 3.5 * 3600_000, []);
-  assert.equal(after3h5.some((f) => f.icao24 === 'a33333'), true, 'Unlisted cargo jet over mid-Pacific must continue tracking beyond 50m');
-  assert.equal(after3h5.some((f) => f.icao24 === 'a44444'), false, 'Unlisted inland flight must expire cleanly after 50m');
-  est.stop();
 });
 
 test('48. High-speed runway takeoff roll / liftoff capture and zero-allocation projectFlightTangent accuracy', () => {
@@ -2588,15 +2299,9 @@ test('49. Compact tuple wire codec (encodeFlightCompactRow / decodeFlightCompact
       altitudeFt: 37000,
       speedKts: 505,
       heading: 68.5,
-      estimated: true,
-      estimateBasis: 'route',
-      estimatedAgeSec: 3600,
-      lastLiveLat: 35.8,
-      lastLiveLon: 141.2,
-      lastLiveAt: 1699996400,
       origin: 'NRT',
       destination: 'LAX',
-      source: 'estimated-route'
+      source: 'adsbfi'
     },
     {
       icao24: 'ae0123',
@@ -2631,11 +2336,6 @@ test('49. Compact tuple wire codec (encodeFlightCompactRow / decodeFlightCompact
     assert.equal(decoded.source, s.source);
     if (s.origin) assert.equal(decoded.origin, s.origin);
     if (s.destination) assert.equal(decoded.destination, s.destination);
-    if (s.estimated) {
-      assert.equal(decoded.estimated, true);
-      assert.equal(decoded.estimateBasis, 'route');
-      assert.equal(decoded.lastLiveLat, 35.8);
-    }
     if (s.isMilitary) assert.equal(decoded.isMilitary, true);
     if (s.oceanicContact) assert.equal(decoded.oceanicContact, true);
     if (s.positionSource) assert.equal(decoded.positionSource, 'ADSC');
@@ -2918,7 +2618,7 @@ test('52. Incremental Redis checkpoints, lease renewal, open-water cold-boot sna
       await new Promise((r) => server.close(r));
     }
 
-    // 4) Idle-gap bridge (45-minute cron delay): cold instance seeds high-altitude cruise flights (<100ms) + flags needsImmediateRefresh
+    // 4) Expired warm-start snapshot (45-minute cron delay): restores 0 stale positions (no dead-reckoning) + flags needsImmediateRefresh
     const nowMs = Date.now();
     const coldAfterGap = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1 });
     const gapSeedCount = coldAfterGap.importLiveState({
@@ -2937,8 +2637,8 @@ test('52. Incremental Redis checkpoints, lease renewal, open-water cold-boot sna
         }
       ]
     }, nowMs);
-    assert.equal(gapSeedCount, 1, 'Only en-route high-altitude cruise jet should be bridged across 45m idle gap');
-    assert.equal(coldAfterGap.needsImmediateRefresh, true, 'Idle-gap bridge must trigger immediate background refresh');
+    assert.equal(gapSeedCount, 0, 'Expired 45m snapshot must not fabricate dead-reckoned flights');
+    assert.equal(coldAfterGap.needsImmediateRefresh, true, 'Expired snapshot must still trigger immediate background refresh');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -2952,7 +2652,7 @@ test('53. Zero-waterfall <head> __aeroglobeBootPromise prefetch, modulepreload, 
 
   assert.match(html, /rel="modulepreload"\s+href="\.\/app\.js"/);
   assert.match(html, /window\.__aeroglobeBootPromise\s*=\s*fetch\(/);
-  assert.match(html, /\/api\/flights\?provider=opensky&estimated=1&format=compact/);
+  assert.match(html, /\/api\/flights\?provider=opensky&format=compact/);
   assert.match(appJs, /window\.__aeroglobeBootPromise/);
   assert.match(appJs, /fetchBackendOnce\(\{\s*focus:\s*false,\s*isBootstrap:\s*true\s*\}\)/);
   assert.match(keepaliveYml, /harvest_wave\s+14/);
@@ -3158,7 +2858,7 @@ test('56. 3-network union ingestOpenSkyStates & POST /api/cron/harvest security 
   }
 });
 
-test('57. 25,000-flight gz: Gzip-Base64 Redis persistence in LiveAdsbClient (20k flights <500KB) & OceanicEstimator (8k anchors <500KB) + plain JSON compat', async () => {
+test('57. 25,000-flight gz: Gzip-Base64 Redis persistence in LiveAdsbClient (20k flights <500KB) + plain JSON compat', async () => {
   const origFetch = globalThis.fetch;
   try {
     const redisKv = new Map();
@@ -3219,38 +2919,7 @@ test('57. 25,000-flight gz: Gzip-Base64 Redis persistence in LiveAdsbClient (20k
     assert.equal(restoredFlights, 20000);
     assert.equal(reader.fleetTypeCursor, 5);
 
-    // Part B: 8,000 anchors in OceanicEstimator compressed under 500 KB
-    const estWriter = new OceanicEstimator({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
-    for (let i = 0; i < 8000; i++) {
-      const hex = (0x600000 + i).toString(16);
-      estWriter.anchors.set(hex, {
-        observedAtMs: now - (i % 600) * 1000,
-        routeState: 'idle',
-        route: null,
-        routeCheckedAt: 0,
-        flight: {
-          icao24: hex,
-          callsign: `UAL${100 + (i % 900)}`,
-          lat: Number((30 + (i % 30) * 0.5).toFixed(3)),
-          lon: Number((-160 + (i % 60) * 0.5).toFixed(3)),
-          altitudeFt: 36000,
-          speedKts: 485,
-          heading: 72,
-          aircraftType: 'B77W',
-          onGround: false
-        }
-      });
-    }
-    assert.equal(await estWriter.savePersistedState(), true);
-    const anchorKey = 'aeroglobe:oceanic_anchors:v1';
-    assert.ok(String(redisKv.get(anchorKey)).startsWith('gz:'), 'Expected gz: prefix for compressed oceanic anchors');
-    assert.ok(savedSizes.get(anchorKey) < 500_000, `Expected 8,000 anchors gz payload <500KB, got ${savedSizes.get(anchorKey)}B`);
-
-    const estReader = new OceanicEstimator({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
-    const restoredAnchors = await estReader.loadPersistedState();
-    assert.equal(restoredAnchors, 8000);
-
-    // Part C: Backward compatibility with legacy plain-JSON Redis values
+    // Part B: Backward compatibility with legacy plain-JSON Redis values
     redisKv.set(warmKey, JSON.stringify({
       version: 1,
       savedAt: now,
@@ -3259,9 +2928,6 @@ test('57. 25,000-flight gz: Gzip-Base64 Redis persistence in LiveAdsbClient (20k
     const legacyReader = new LiveAdsbClient({ serverless: true, upstashUrl: 'https://upstash.gztest', upstashToken: 'tok' });
     assert.equal(await legacyReader.loadWarmStartState(), 1);
     assert.equal(legacyReader.hubFlights.has('71legacy'), true);
-
-    estWriter.stop();
-    estReader.stop();
   } finally {
     globalThis.fetch = origFetch;
   }

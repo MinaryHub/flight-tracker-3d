@@ -451,40 +451,15 @@ export function parseAdsbFiAircraft(ac, nowSec = Math.floor(Date.now() / 1000), 
 }
 
 /**
- * Dead-reckon a live ADS-B / ADS-C aircraft position forward by elapsedSec using its groundspeed and true track.
+ * Great-circle surface distance in kilometers between two WGS84 lat/lon coordinates.
  */
-export function deadReckonFlight(flight, elapsedSec, maxSec = 180) {
-  if (!flight || flight.onGround || !flight.speedMs || elapsedSec <= 0 || elapsedSec > maxSec) {
-    return flight;
-  }
-  const distKm = (flight.speedMs * elapsedSec) / 1000;
-  const angularDist = distKm / 6371.0088;
-  const bearing = (flight.heading * Math.PI) / 180;
-  const lat1 = (flight.lat * Math.PI) / 180;
-  const lon1 = (flight.lon * Math.PI) / 180;
-
-  const sinLat2 = Math.sin(lat1) * Math.cos(angularDist) +
-    Math.cos(lat1) * Math.sin(angularDist) * Math.cos(bearing);
-  const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
-  const lon2 = lon1 + Math.atan2(
-    Math.sin(bearing) * Math.sin(angularDist) * Math.cos(lat1),
-    Math.cos(angularDist) - Math.sin(lat1) * Math.sin(lat2)
-  );
-
-  let nextLon = (lon2 * 180) / Math.PI;
-  if (nextLon > 180) nextLon -= 360;
-  if (nextLon < -180) nextLon += 360;
-
-  const altStepSec = Math.min(elapsedSec, 90);
-  const nextAltM = Math.max(0, Math.round(flight.altitudeM + (flight.verticalRateMs || 0) * altStepSec));
-
-  return {
-    ...flight,
-    lat: Number(((lat2 * 180) / Math.PI).toFixed(4)),
-    lon: Number(nextLon.toFixed(4)),
-    altitudeM: nextAltM,
-    altitudeFt: Math.round(nextAltM * 3.28084)
-  };
+export function haversineKm(lat1, lon1, lat2, lon2) {
+  const deg2rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * deg2rad;
+  const dLon = (lon2 - lon1) * deg2rad;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * deg2rad) * Math.cos(lat2 * deg2rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6371.0088 * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
 export class LiveAdsbClient {
@@ -572,10 +547,10 @@ export class LiveAdsbClient {
     this.specialFeedCycle = 0;
     this.specialFeeds = { milCount: 0, emergencyCount: 0, lastAt: null };
 
-    // Cold-boot warm-start persistence (Upstash Redis + optional local file) + 30m rolling planetary/oceanic retention
-    this.hubRetentionMs = Number(options.hubRetentionMs || (this.serverless ? 1_800_000 : 320_000));
-    this.oceanicRetentionMs = Number(options.oceanicRetentionMs || 30 * 60_000);
-    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 1_800_000 : 300_000));
+    // Cold-boot warm-start persistence (Upstash Redis + optional local file) + fresh pure-live retention
+    this.hubRetentionMs = Number(options.hubRetentionMs || (this.serverless ? 600_000 : 320_000));
+    this.oceanicRetentionMs = Number(options.oceanicRetentionMs || 25 * 60_000);
+    this.warmStartMaxAgeMs = Number(options.warmStartMaxAgeMs || (this.serverless ? 600_000 : 300_000));
     this.warmStartRedisTtlSec = Number(options.warmStartRedisTtlSec || (this.serverless ? 14_400 : 300));
     this.upstashUrl = options.upstashUrl ?? process.env.UPSTASH_REDIS_REST_URL ?? '';
     this.upstashToken = options.upstashToken ?? process.env.UPSTASH_REDIS_REST_TOKEN ?? '';
@@ -666,13 +641,12 @@ export class LiveAdsbClient {
     }
     const now = Date.now();
     if (this.cachedFlyItaly.length > 0 && now - this.lastFlyItalyFetchMs < 15_000) {
-      const elapsedSec = (now - this.lastFlyItalySuccessMs) / 1000;
       return {
         ok: true,
         source: 'flyitaly',
         updatedAt: this.lastFlyItalySuccessMs,
         totalRaw: this.cachedFlyItaly.length,
-        flights: this.cachedFlyItaly.map((f) => deadReckonFlight(f, elapsedSec))
+        flights: this.cachedFlyItaly
       };
     }
 
@@ -884,13 +858,12 @@ export class LiveAdsbClient {
   async fetchOpenSky({ scheduleBackground = null } = {}) {
     const now = Date.now();
     if (this.cachedOpenSky.length > 0 && now - this.lastOpenSkyFetchMs < this.pollIntervalMs) {
-      const elapsedSec = (now - this.lastOpenSkySuccessMs) / 1000;
       return {
         ok: true,
         source: 'opensky',
         cached: true,
         updatedAt: this.lastOpenSkySuccessMs,
-        flights: this.cachedOpenSky.map((f) => deadReckonFlight(f, elapsedSec))
+        flights: this.cachedOpenSky
       };
     }
 
@@ -900,13 +873,12 @@ export class LiveAdsbClient {
       now - this.lastOpenSkyRedisLoadMs >= 15_000) {
       const redisHit = await this.loadOpenSkyFromRedis();
       if (redisHit && Date.now() - redisHit.updatedAt < this.pollIntervalMs) {
-        const elapsedSec = (Date.now() - redisHit.updatedAt) / 1000;
         return {
           ok: true,
           source: 'opensky',
           cached: true,
           updatedAt: redisHit.updatedAt,
-          flights: redisHit.flights.map((f) => deadReckonFlight(f, elapsedSec))
+          flights: redisHit.flights
         };
       }
     }
@@ -1148,15 +1120,10 @@ export class LiveAdsbClient {
     for (const entry of this.hubFlights.values()) {
       const ageSec = (now - entry.fetchedAt) / 1000;
       const f = entry.flight;
-      if (f?.oceanicContact) {
-        if (ageSec <= maxOceanicSec) {
-          const seenOffsetSec = typeof f.seenPosSec === 'number' ? Math.min(1200, Math.max(0, f.seenPosSec)) : 0;
-          list.push(deadReckonFlight(f, Math.min(ageSec + seenOffsetSec, 1800), 1800));
-        }
-      } else if (ageSec <= maxTerrestrialSec) {
-        const isSteadyCruise = (f?.altitudeFt || 0) >= 22000 && (f?.speedKts || 0) >= 280 && Math.abs(f?.verticalRateFpm || 0) < 600;
-        const maxDriftSec = isSteadyCruise ? 480 : 150;
-        list.push(deadReckonFlight(f, Math.min(ageSec, maxDriftSec), maxDriftSec));
+      if (!f) continue;
+      const maxSec = f.oceanicContact ? maxOceanicSec : maxTerrestrialSec;
+      if (ageSec <= maxSec) {
+        list.push(f);
       }
     }
     return this.sampleEvenly(list, this.maxFlights);
@@ -1174,26 +1141,6 @@ export class LiveAdsbClient {
       }
     }
     return out;
-  }
-
-  getCoverageMaskHubs() {
-    const active = this.getActiveCoverageHubs();
-    if (this.scannedCells.size >= 20 && active.length >= 15) {
-      return active;
-    }
-    // Cold-start / early-scan fallback: mask terrestrial regions with static 103 hubs so stale
-    // inland anchors never flood the globe as purple oceanic estimates while live hubs warm up.
-    const merged = new Map();
-    for (let i = 0; i < GLOBAL_LIVE_HUBS.length; i++) {
-      const h = GLOBAL_LIVE_HUBS[i];
-      const hub = { id: h.id, lat: h.lat, lon: h.lon };
-      if (typeof h.maskRadiusKm === 'number' && h.maskRadiusKm > 0) hub.radiusKm = h.maskRadiusKm;
-      merged.set(h.id, hub);
-    }
-    for (let i = 0; i < active.length; i++) {
-      merged.set(active[i].id, active[i]);
-    }
-    return Array.from(merged.values());
   }
 
   _viewportBucketKey(lat, lon) {
@@ -1324,15 +1271,15 @@ export class LiveAdsbClient {
 
   _ensureHubHarvesterRunning() {
     if (this.serverless || this.harvesterTimer) return;
-    // Dual-provider parallel sweep across 103 global cells (including oceanic gateways):
-    // Strictly <= 0.7 req/s per provider when active, and throttles to ~0.35 req/s in 24/7 idle-cruise
-    // so coastal departures continuously feed OceanicEstimator even between visitors!
+    // Dual-provider parallel sweep across 155 global hubs + 22 oceanic corridors:
+    // Strictly respects provider intervals when active, and throttles in 24/7 idle-cruise
+    // so live transponder caches stay warm even between visitors.
     let idleSkipToggle = false;
     this.harvesterTimer = setInterval(async () => {
       const idle = Date.now() - this.lastClientActivityMs > 180_000 && this.scannedCells.size >= GLOBAL_LIVE_HUBS.length;
       if (idle) {
         idleSkipToggle = !idleSkipToggle;
-        if (idleSkipToggle) return; // Half-speed gentle 24/7 oceanic anchor harvesting
+        if (idleSkipToggle) return; // Half-speed gentle 24/7 live ADS-B harvesting
       }
       if (this.harvesterBusy) return;
       this.harvesterBusy = true;
@@ -1940,13 +1887,12 @@ export class LiveAdsbClient {
         const redisHit = await this.loadOpenSkyFromRedis();
         if (redisHit && Array.isArray(redisHit.flights) && redisHit.flights.length > 0 &&
           Date.now() - redisHit.updatedAt < this.pollIntervalMs) {
-          const elapsedSec = (Date.now() - redisHit.updatedAt) / 1000;
           return {
             ok: true,
             source: 'opensky',
             cached: true,
             updatedAt: redisHit.updatedAt,
-            flights: redisHit.flights.map((f) => deadReckonFlight(f, elapsedSec))
+            flights: redisHit.flights
           };
         }
       }
@@ -2212,7 +2158,7 @@ export class LiveAdsbClient {
     const baseMaxAgeMs = Math.max(this.hubRetentionMs, this.warmStartMaxAgeMs);
     const oceanicMaxAgeMs = Math.max(baseMaxAgeMs, this.oceanicRetentionMs);
     let restored = 0;
-    const staleCandidates = (this.serverless && !mergeOnly && this.hubFlights.size === 0) ? [] : null;
+    let sawExpiredItems = false;
 
     const ingestItem = (item) => {
       if (!item?.icao24 || !item?.flight || typeof item.fetchedAt !== 'number') return;
@@ -2220,9 +2166,7 @@ export class LiveAdsbClient {
       const maxAllowed = item.flight?.oceanicContact ? oceanicMaxAgeMs : baseMaxAgeMs;
       if (ageMs < -5000) return;
       if (ageMs > maxAllowed) {
-        if (staleCandidates && ageMs <= 75 * 60_000) {
-          staleCandidates.push(item);
-        }
+        sawExpiredItems = true;
         return;
       }
       const existing = this.hubFlights.get(item.icao24);
@@ -2243,28 +2187,8 @@ export class LiveAdsbClient {
       }
     }
 
-    // Serverless idle-gap bridge (30m-75m cron delay): seed high-altitude en-route cruise aircraft dead-reckoned
-    // forward for instant <100ms first paint while flagging needsImmediateRefresh for non-blocking background sweep.
-    if (restored === 0 && staleCandidates && staleCandidates.length > 0) {
-      if (typeof this.onFlightsObserved === 'function') {
-        this.onFlightsObserved(staleCandidates.map((it) => it.flight), savedAt);
-      }
-      const seedFetchedAt = nowMs - Math.floor(this.hubRetentionMs * 0.85);
-      for (let i = 0; i < staleCandidates.length && restored < 4500; i++) {
-        const it = staleCandidates[i];
-        const f = it.flight;
-        if (!f || f.onGround) continue;
-        if ((f.altitudeFt || 0) < 26000 || (f.speedKts || 0) < 350) continue;
-        const driftSec = Math.min(900, Math.max(0, (nowMs - it.fetchedAt) / 1000));
-        this.hubFlights.set(it.icao24, {
-          flight: deadReckonFlight(f, driftSec, 900),
-          fetchedAt: seedFetchedAt
-        });
-        restored++;
-      }
-      if (restored > 0) {
-        this.needsImmediateRefresh = true;
-      }
+    if (restored === 0 && sawExpiredItems && this.serverless && !mergeOnly && this.hubFlights.size === 0) {
+      this.needsImmediateRefresh = true;
     }
 
     if (Array.isArray(data.activeHubs)) {
@@ -2509,8 +2433,7 @@ export class LiveAdsbClient {
       this.singleIcaoThrottledCount++;
       const hubEntry = this.hubFlights.get(hex);
       if (hubEntry && hubEntry.flight) {
-        const ageSec = Math.min(150, Math.max(0, (now - hubEntry.fetchedAt) / 1000));
-        return { ok: true, cached: true, throttled: true, flight: deadReckonFlight(hubEntry.flight, ageSec) };
+        return { ok: true, cached: true, throttled: true, flight: hubEntry.flight };
       }
       return { ok: false, skipped: true, throttled: true, error: '단일 항공기 실시간 조회 속도 제한', flight: null };
     }

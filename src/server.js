@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { AIRPORTS } from './airports.js';
 import { LiveAdsbClient } from './opensky.js';
 import { AircraftEnrichmentService } from './enrichment.js';
-import { OceanicEstimator } from './oceanic-estimator.js';
 import { matchesFlightQuery, encodeFlightCompactRow, decodeFlightCompactRow } from '../public/aviation-meta.js';
 
 export { encodeFlightCompactRow, decodeFlightCompactRow };
@@ -307,14 +306,6 @@ export function compactFlightForList(f) {
   if (f.oceanicContact === true) out.oceanicContact = true;
   if (f.source === 'opensky' && f.originCountry) out.originCountry = f.originCountry;
 
-  if (f.estimated === true) {
-    out.estimated = true;
-    if (f.estimateBasis) out.estimateBasis = f.estimateBasis;
-    if (f.estimatedAgeSec != null) out.estimatedAgeSec = f.estimatedAgeSec;
-    if (f.lastLiveLat != null) out.lastLiveLat = f.lastLiveLat;
-    if (f.lastLiveLon != null) out.lastLiveLon = f.lastLiveLon;
-    if (f.lastLiveAt != null) out.lastLiveAt = f.lastLiveAt;
-  }
   if (f.origin) out.origin = f.origin;
   if (f.destination) out.destination = f.destination;
   if (f.originCoords) out.originCoords = f.originCoords;
@@ -363,7 +354,6 @@ export function createRequestHandler(options = {}) {
   const serverless = Boolean(options.serverless ?? (process.env.VERCEL === '1'));
   const adsbClient = options.adsbClient || new LiveAdsbClient({ serverless });
   const enrichmentService = options.enrichmentService || new AircraftEnrichmentService();
-  const oceanicEstimator = options.oceanicEstimator || new OceanicEstimator({ enrichmentService, serverless });
   const trackHistory = new Map();
 
   // Production-grade caching & per-IP rate limits (configurable for tests)
@@ -405,15 +395,13 @@ export function createRequestHandler(options = {}) {
   let hydratedOnce = false;
   let hydrationPromise = null;
   let lastWarmPersistMs = 0;
-  let lastOceanicPersistMs = 0;
 
   async function ensureHydrated() {
     if (!serverless || hydratedOnce) return;
     if (!hydrationPromise) {
-      hydrationPromise = Promise.allSettled([
-        typeof oceanicEstimator.loadPersistedState === 'function' ? oceanicEstimator.loadPersistedState() : null,
+      hydrationPromise = Promise.resolve(
         typeof adsbClient.loadWarmStartState === 'function' ? adsbClient.loadWarmStartState() : null
-      ]).finally(() => {
+      ).catch(() => null).finally(() => {
         hydratedOnce = true;
         hydrationPromise = null;
       });
@@ -425,20 +413,13 @@ export function createRequestHandler(options = {}) {
     if (!serverless) return false;
     const now = Date.now();
     const wantWarm = (force || now - lastWarmPersistMs >= 25_000) && typeof adsbClient.saveWarmStartState === 'function';
-    const wantOceanic = (force || now - lastOceanicPersistMs >= 60_000) && typeof oceanicEstimator.savePersistedState === 'function';
-    if (!wantWarm && !wantOceanic) return false;
-    if (wantWarm) lastWarmPersistMs = now;
-    if (wantOceanic) lastOceanicPersistMs = now;
-    const tasks = [];
-    if (wantWarm) tasks.push(adsbClient.saveWarmStartState());
-    if (wantOceanic) tasks.push(oceanicEstimator.savePersistedState());
-    const results = await Promise.allSettled(tasks);
-    return results.some((r) => r.status === 'fulfilled' && Boolean(r.value));
-  }
-
-  // Feed background harvester contacts directly into the oceanic anchor tracker
-  if (adsbClient && typeof adsbClient === 'object') {
-    adsbClient.onFlightsObserved = (flights, nowMs) => oceanicEstimator.observeLiveFlights(flights, nowMs);
+    if (!wantWarm) return false;
+    lastWarmPersistMs = now;
+    try {
+      return Boolean(await adsbClient.saveWarmStartState());
+    } catch {
+      return false;
+    }
   }
 
   function recordTracks(flights) {
@@ -470,7 +451,6 @@ export function createRequestHandler(options = {}) {
     const lat = Number.isFinite(Number(params.lat)) ? Number(params.lat) : 37.46;
     const lon = Number.isFinite(Number(params.lon)) ? Number(params.lon) : 126.44;
     const distNm = Number.isFinite(Number(params.dist)) ? Number(params.dist) : 250;
-    const includeEstimated = Boolean(params.includeEstimated);
     const focus = Boolean(params.focus);
 
     const result = await adsbClient.fetchLiveFlights({
@@ -482,25 +462,9 @@ export function createRequestHandler(options = {}) {
       scheduleBackground
     });
     let combinedFlights = result.flights;
-    let estimatedCount = 0;
 
     if (result.ok) {
       recordTracks(result.flights);
-      oceanicEstimator.observeLiveFlights(result.flights);
-
-      if (includeEstimated && provider !== 'adsbfi') {
-        const liveSet = new Set(result.flights.map((f) => f.icao24));
-        const activeHubs = typeof adsbClient.getCoverageMaskHubs === 'function'
-          ? adsbClient.getCoverageMaskHubs()
-          : (typeof adsbClient.getActiveCoverageHubs === 'function'
-            ? adsbClient.getActiveCoverageHubs()
-            : null);
-        const estimated = oceanicEstimator.getEstimatedFlights(liveSet, Date.now(), activeHubs, { maxHeadingEstimates: 2500 });
-        estimatedCount = estimated.length;
-        if (estimatedCount > 0) {
-          combinedFlights = [...result.flights, ...estimated];
-        }
-      }
 
       if (enrichmentService && typeof enrichmentService.peekCached === 'function' && combinedFlights.length > 0) {
         combinedFlights = combinedFlights.map((f) => mergeCachedEnrichment(f, enrichmentService));
@@ -513,11 +477,6 @@ export function createRequestHandler(options = {}) {
             batchRes = await adsbClient.inFlightServerlessBatch.catch(() => null);
           }
           if (batchRes?.leasedByOther) return;
-          if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
-            Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
-            oceanicEstimator.lastBackgroundLookupMs = Date.now();
-            await oceanicEstimator.flushLookupsBatch(10).catch(() => {});
-          }
           await persistServerlessState(false);
         };
         if (typeof scheduleBackground === 'function') {
@@ -537,8 +496,8 @@ export function createRequestHandler(options = {}) {
       updatedAt: result.updatedAt || null,
       totalRaw: result.totalRaw ?? result.flights.length,
       scanProgress: result.scanProgress || null,
-      liveCount: result.flights.length,
-      estimatedCount,
+      liveCount: combinedFlights.length,
+      estimatedCount: 0,
       count: combinedFlights.length,
       totalCount: combinedFlights.length,
       flights: combinedFlights
@@ -611,7 +570,7 @@ export function createRequestHandler(options = {}) {
   }
 
   async function getCachedGlobalSnapshot(params, scheduleBackground = null) {
-    const cacheKey = `${params.provider}:${params.includeEstimated ? 1 : 0}`;
+    const cacheKey = String(params.provider || 'opensky');
     const now = Date.now();
     const parsedLat = Number(params.lat);
     const parsedLon = Number(params.lon);
@@ -647,11 +606,6 @@ export function createRequestHandler(options = {}) {
             includeFleetTypes: Boolean(adsbClient.minProviderIntervalMs >= 100)
           });
           if (!hRes?.leasedByOther) {
-            if (typeof oceanicEstimator.flushLookupsBatch === 'function' &&
-              Date.now() - (oceanicEstimator.lastBackgroundLookupMs || 0) >= 12_000) {
-              oceanicEstimator.lastBackgroundLookupMs = Date.now();
-              await oceanicEstimator.flushLookupsBatch(10).catch(() => {});
-            }
             await persistServerlessState(false);
           }
         });
@@ -702,7 +656,7 @@ export function createRequestHandler(options = {}) {
 
     const work = (async () => {
       const payload = await resolveLiveFlights(
-        { provider: 'adsbfi', lat: latQ, lon: lonQ, dist: distQ, includeEstimated: false, focus: Boolean(params.focus) },
+        { provider: 'adsbfi', lat: latQ, lon: lonQ, dist: distQ, focus: Boolean(params.focus) },
         scheduleBackground
       );
       const entry = buildSnapshotEntry(payload);
@@ -755,8 +709,7 @@ export function createRequestHandler(options = {}) {
           status: 'ok',
           mode: 'live-only',
           runtime: serverless ? 'vercel-serverless' : 'node-server',
-          uptimeSec: Math.round(process.uptime()),
-          oceanicAnchors: oceanicEstimator.getStats().trackedAnchors
+          uptimeSec: Math.round(process.uptime())
         });
       }
 
@@ -767,7 +720,6 @@ export function createRequestHandler(options = {}) {
           runtime: serverless ? 'vercel-serverless' : 'node-server',
           nodeVersion: process.version,
           upstream: adsbClient.getStatus(),
-          oceanic: oceanicEstimator.getStats(),
           enrichment: typeof enrichmentService.getStats === 'function' ? enrichmentService.getStats() : null,
           server: { ...serverStats, snapshotCacheMs },
           airportsCount: AIRPORTS.length,
@@ -847,8 +799,6 @@ export function createRequestHandler(options = {}) {
           if (typeof adsbClient.ingestOpenSkyStates === 'function') {
             const mergedOs = adsbClient.ingestOpenSkyStates(osRes.flights, osRes.updatedAt || Date.now());
             openSkyIngested += mergedOs?.ingested || 0;
-          } else {
-            oceanicEstimator.observeLiveFlights(osRes.flights);
           }
           if (!harvestResult.totalHarvested) {
             harvestResult.totalHarvested = osRes.flights.length;
@@ -856,10 +806,6 @@ export function createRequestHandler(options = {}) {
           }
         }
 
-        let routesResolved = 0;
-        if (!harvestResult?.leasedByOther && typeof oceanicEstimator.flushLookupsBatch === 'function') {
-          routesResolved = await oceanicEstimator.flushLookupsBatch(16);
-        }
         const persisted = (!harvestResult?.leasedByOther || openSkyIngested > 0)
           ? await persistServerlessState(true)
           : false;
@@ -870,8 +816,6 @@ export function createRequestHandler(options = {}) {
           openSkyRefreshed,
           openSkyIngested,
           ...harvestResult,
-          routesResolved,
-          oceanicAnchors: oceanicEstimator.getStats().trackedAnchors,
           persisted
         });
       }
@@ -920,8 +864,6 @@ export function createRequestHandler(options = {}) {
         const lon = reqUrl.searchParams.get('lon');
         const dist = reqUrl.searchParams.get('dist');
         const q = reqUrl.searchParams.get('q') || '';
-        const estParam = reqUrl.searchParams.get('estimated');
-        const includeEstimated = estParam === '1' || estParam === 'true';
         const focusParam = reqUrl.searchParams.get('focus');
         const focus = focusParam === '1' || focusParam === 'true';
         const wantCompact = reqUrl.searchParams.get('format') === 'compact';
@@ -929,7 +871,7 @@ export function createRequestHandler(options = {}) {
         // Fast path: pre-serialized + pre-gzipped global/local snapshot shared across all concurrent visitors!
         const entry = provider === 'adsbfi'
           ? await getCachedLocalSnapshot({ lat, lon, dist, focus }, scheduleBackground)
-          : await getCachedGlobalSnapshot({ provider, lat, lon, dist, includeEstimated, focus }, scheduleBackground);
+          : await getCachedGlobalSnapshot({ provider, lat, lon, dist, focus }, scheduleBackground);
 
         if (!q) {
           return sendPreEncoded(req, res, 200, entry, { compact: wantCompact });
@@ -983,7 +925,6 @@ export function createRequestHandler(options = {}) {
           const liveRes = await adsbClient.fetchSingleAircraftLive(icao24);
           if (liveRes?.ok && liveRes.flight) {
             recordTracks([liveRes.flight]);
-            oceanicEstimator.observeLiveFlights([liveRes.flight]);
             return sendJson(req, res, 200, {
               ok: true,
               highFreq: true,
@@ -994,7 +935,7 @@ export function createRequestHandler(options = {}) {
           }
         }
 
-        const snapEntry = await getCachedGlobalSnapshot({ provider, includeEstimated: true }, scheduleBackground);
+        const snapEntry = await getCachedGlobalSnapshot({ provider }, scheduleBackground);
         const payload = snapEntry.fullPayload || snapEntry.payload;
         const flight = payload.flights.find((f) => f.icao24 === icao24);
         if (!flight) {
@@ -1052,8 +993,6 @@ export function createRequestHandler(options = {}) {
         const lat = reqUrl.searchParams.get('lat');
         const lon = reqUrl.searchParams.get('lon');
         const dist = reqUrl.searchParams.get('dist');
-        const estParam = reqUrl.searchParams.get('estimated');
-        const includeEstimated = estParam === '1' || estParam === 'true';
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1065,7 +1004,7 @@ export function createRequestHandler(options = {}) {
         if (typeof res.flushHeaders === 'function') res.flushHeaders();
         res.write(': connected\n\n');
 
-        const client = { res, provider, lat, lon, dist, includeEstimated };
+        const client = { res, provider, lat, lon, dist };
         sseClients.add(client);
 
         const pushUpdate = async () => {
@@ -1075,8 +1014,7 @@ export function createRequestHandler(options = {}) {
               provider: client.provider,
               lat: client.lat,
               lon: client.lon,
-              dist: client.dist,
-              includeEstimated: client.includeEstimated
+              dist: client.dist
             });
             res.write(`event: flights\ndata: ${JSON.stringify(snapEntry.payload)}\n\n`);
           } catch {
@@ -1141,14 +1079,13 @@ export function createRequestHandler(options = {}) {
 
   function close() {
     if (typeof adsbClient.stop === 'function') adsbClient.stop();
-    if (typeof oceanicEstimator.stop === 'function') oceanicEstimator.stop();
     for (const c of sseClients) {
       if (!c.res.writableEnded) c.res.end();
     }
     sseClients.clear();
   }
 
-  return { handler, close, ensureHydrated, adsbClient, enrichmentService, oceanicEstimator };
+  return { handler, close, ensureHydrated, adsbClient, enrichmentService };
 }
 
 export function createAppServer(options = {}) {
@@ -1164,23 +1101,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const warmStartFile = process.env.LIVE_WARMSTART_FILE || path.resolve(__dirname, '../data/live-warmstart.json');
   const adsbClient = new LiveAdsbClient({ warmStartFile });
   const enrichmentService = new AircraftEnrichmentService();
-  const stateFile = process.env.OCEANIC_STATE_FILE || path.resolve(__dirname, '../data/oceanic-anchors.json');
-  const oceanicEstimator = new OceanicEstimator({ enrichmentService, stateFile });
-  const server = createAppServer({ adsbClient, enrichmentService, oceanicEstimator, snapshotCacheMs: 3000 });
+  const server = createAppServer({ adsbClient, enrichmentService, snapshotCacheMs: 3000 });
 
   server.listen(PORT, HOST, () => {
     console.log(`[AeroGlobe3D] Public-ready Live ADS-B server listening on http://${HOST}:${PORT}`);
-    // Restore persisted oceanic anchors + recent live warm-start snapshot immediately
-    oceanicEstimator.startPersistence();
+    // Restore recent live warm-start snapshot immediately
     adsbClient.startWarmup();
   });
 
   const gracefulShutdown = async () => {
     try {
-      await Promise.allSettled([
-        oceanicEstimator.savePersistedState(),
-        adsbClient.saveWarmStartState()
-      ]);
+      await adsbClient.saveWarmStartState();
     } catch {
       // Ignore
     }

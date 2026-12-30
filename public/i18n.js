@@ -34,8 +34,6 @@ export const I18N_DICTIONARY = {
     toggleTrails: 'Trails',
     togglePlaces: 'Places',
     toggleAirports: 'Airports',
-    toggleEstimated: 'Oceanic Est.',
-    toggleEstimatedTitle: 'Project real coastal ADS-B flights across oceanic blind spots along actual routes',
     presetKorea: 'East Asia',
     presetWorld: 'World',
     presetEurope: 'Europe',
@@ -46,8 +44,6 @@ export const I18N_DICTIONARY = {
 
     // Bottom-Right Legend & Filters
     legendAltTitle: 'ALT (FT)',
-    legendEstimated: 'Est.',
-    legendEstimatedTitle: 'Filter oceanic estimated flights only',
     legendTypeTitle: 'Filter',
     filterHeavy: 'Heavy',
     filterHeavyTitle: 'Filter super-heavy 4-engine & widebody jets',
@@ -69,9 +65,6 @@ export const I18N_DICTIONARY = {
     listEmptyBody: 'Waiting for live ADS-B signals or no flights match your filter.',
     listSearchSummary: 'Showing top {shown} of {total} matching flights',
     listLiveSummary: 'Showing {shown} nearest of {total} live flights',
-    estShortBadge: 'Est.',
-    estFullBadge: 'Oceanic Est.',
-    countWithEst: '{live} (+{est} est.)',
 
     // Flight Detail Panel
     originLabel: 'ORIGIN',
@@ -112,8 +105,6 @@ export const I18N_DICTIONARY = {
     sharePrompt: 'Copy share link:',
 
     // Flight Phases & Avionics
-    phaseEstRoute: 'Oceanic Est. (Route)',
-    phaseEstHeading: 'Oceanic Est. (Track)',
     phaseEmergency7700: 'Emergency (7700)',
     phaseEmergency7600: 'Radio Failure (7600)',
     phaseEmergency7500: 'Hijack Alert (7500)',
@@ -140,8 +131,6 @@ export const I18N_DICTIONARY = {
     noData: 'N/A',
     notReceived: 'N/A',
     builtYear: 'Built {year}',
-    estSourceRoute: 'Estimated · Great Circle Route',
-    estSourceTrack: 'Estimated · Last Track',
     lastSignalPrefix: 'Last live {age}',
     justNow: 'Just now',
     secAgo: '{s}s ago',
@@ -276,8 +265,6 @@ export const I18N_DICTIONARY = {
     toggleTrails: '비행 궤적',
     togglePlaces: '주요 지명',
     toggleAirports: '공항 허브',
-    toggleEstimated: '공해상 추정',
-    toggleEstimatedTitle: '해안 마지막 실시간 수신 항공기를 실제 노선(adsbdb) 따라 공해상 추정 표시',
     presetKorea: '한국·동아시아',
     presetWorld: '전 세계',
     presetEurope: '유럽',
@@ -288,8 +275,6 @@ export const I18N_DICTIONARY = {
 
     // Bottom-Right Legend & Filters
     legendAltTitle: '고도 (FT)',
-    legendEstimated: '추정',
-    legendEstimatedTitle: '공해상 추정 항공기만 필터링',
     legendTypeTitle: '기종 필터',
     filterHeavy: '대형',
     filterHeavyTitle: '초대형 4발 · 광동체 여객기만 보기',
@@ -311,9 +296,6 @@ export const I18N_DICTIONARY = {
     listEmptyBody: '실시간 ADS-B 신호를 기다리는 중이거나 검색 결과가 없습니다.',
     listSearchSummary: '검색 결과 {total}대 중 상위 {shown}대',
     listLiveSummary: '실시간 {total}대 중 현재 화면 인접 {shown}대',
-    estShortBadge: '추정',
-    estFullBadge: '공해상 추정',
-    countWithEst: '{live} (+추정 {est})',
 
     // Flight Detail Panel
     originLabel: '출발지',
@@ -354,8 +336,6 @@ export const I18N_DICTIONARY = {
     sharePrompt: '공유 링크를 복사하세요:',
 
     // Flight Phases & Avionics
-    phaseEstRoute: '공해상 추정 (노선)',
-    phaseEstHeading: '공해상 추정 (항로)',
     phaseEmergency7700: '비상 (7700)',
     phaseEmergency7600: '통신두절 (7600)',
     phaseEmergency7500: '긴급 (7500)',
@@ -382,8 +362,6 @@ export const I18N_DICTIONARY = {
     noData: '정보 없음',
     notReceived: '미수신',
     builtYear: '{year}년 제작',
-    estSourceRoute: 'Estimated · 실제 노선 대권 추정',
-    estSourceTrack: 'Estimated · 마지막 항로 추정',
     lastSignalPrefix: '마지막 수신 {age}',
     justNow: '방금 수신',
     secAgo: '{s}초 전',

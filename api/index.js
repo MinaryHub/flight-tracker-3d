@@ -16,7 +16,7 @@ function getApp() {
 }
 
 /**
- * Normalizes Vercel rewrite URLs (`/api/index.js?__route=flights&estimated=1` -> `/api/flights?estimated=1`)
+ * Normalizes Vercel rewrite URLs (`/api/index.js?__route=flights&provider=opensky` -> `/api/flights?provider=opensky`)
  * while leaving direct `/api/...` paths untouched.
  */
 export function normalizeVercelRequestUrl(rawUrl, host = 'localhost') {

@@ -1,4 +1,4 @@
-name: Keep Global ADS-B & Oceanic Harvester Fresh
+name: Keep Global Live ADS-B Harvester Fresh
 
 on:
   schedule:
@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Multi-cycle global fleet-type, 155-hub & oceanic harvest + Edge CDN pre-warm
+      - name: Multi-cycle global fleet-type, 155-hub & oceanic ADS-B harvest + Edge CDN pre-warm
         env:
           VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -60,8 +60,7 @@ jobs:
           }
 
           warm_edge() {
-            curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&estimated=1&format=compact" -o /dev/null || true
-            curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&estimated=0&format=compact" -o /dev/null || true
+            curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&format=compact" -o /dev/null || true
           }
 
           # Cycle 1: Full planet-wide fleet-type sweep (7 groups + /ladd + /pia) + multi-hub & oceanic corridors + Edge pre-warm

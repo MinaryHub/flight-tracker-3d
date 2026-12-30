@@ -583,29 +583,6 @@ body {
   color: var(--accent-danger);
 }
 
-.phase-tag.estimated {
-  background: rgba(192, 132, 252, 0.2);
-  color: #d8b4fe;
-}
-
-.est-toggle.active {
-  background: rgba(192, 132, 252, 0.2);
-  border-color: rgba(192, 132, 252, 0.55);
-  color: #e9d5ff;
-}
-
-.est-pill {
-  display: inline-block;
-  margin-left: 4px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 9.5px;
-  font-weight: 600;
-  background: rgba(192, 132, 252, 0.22);
-  color: #d8b4fe;
-  vertical-align: middle;
-}
-
 .aircraft-photo-card {
   margin: 0;
   border-radius: var(--radius-md);
@@ -1321,12 +1298,6 @@ body {
   border-color: rgba(56, 189, 248, 0.75);
   color: #e0f2fe;
   font-weight: 700;
-}
-
-.legend-filter-btn[data-filter="estimated"].active {
-  background: rgba(192, 132, 252, 0.24);
-  border-color: rgba(192, 132, 252, 0.8);
-  color: #f3e8ff;
 }
 
 .legend-clear-btn {

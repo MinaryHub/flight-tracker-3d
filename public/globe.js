@@ -320,13 +320,12 @@ export function computeZoomToCursorCamera({
  */
 export function formatAtcTagLabel(flight, zoom) {
   if (!flight) return '';
-  const isEstimated = Boolean(flight.estimated);
-  const isEmergency = !isEstimated && (flight.squawk === '7700' || flight.squawk === '7600' || flight.squawk === '7500');
+  const isEmergency = flight.squawk === '7700' || flight.squawk === '7600' || flight.squawk === '7500';
   const ident = flight.iataFlight || flight.callsign || flight.icao24 || '';
   if (isEmergency) {
     return `🚨 ${flight.squawk} ${flight.callsign || ident}`;
   }
-  const base = `${isEstimated ? '~' : ''}${ident}`;
+  const base = ident;
   if (zoom >= 4.5 && typeof flight.altitudeFt === 'number' && flight.altitudeFt > 0) {
     const vr = flight.verticalRateFpm || 0;
     const trend = vr > 350 ? '↑' : (vr < -350 ? '↓' : '');
@@ -1919,30 +1918,6 @@ export class Globe3D {
         ctx.fillText(ep.code, p.x + 12, p.y + 0.5);
       }
     }
-
-    // Mark the last coastal real-time ADS-B reception anchor for estimated oceanic aircraft
-    if (flight.estimated && typeof flight.lastLiveLat === 'number' && typeof flight.lastLiveLon === 'number') {
-      const pAnchor = this._projectVec(latLonToVec3(flight.lastLiveLat, flight.lastLiveLon), mat, cx, cy, R, 1.012);
-      if (pAnchor.z > 0) {
-        ctx.fillStyle = '#c084fc';
-        ctx.beginPath();
-        ctx.arc(pAnchor.x, pAnchor.y, 3.6, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = isLight ? '#ffffff' : '#091526';
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-
-        const tag = this.options.lang === 'ko' ? '마지막 수신' : 'Last ADS-B';
-        ctx.font = '600 9.5px -apple-system, BlinkMacSystemFont, "Noto Sans KR", sans-serif';
-        const tw = ctx.measureText(tag).width + 8;
-        ctx.fillStyle = isLight ? 'rgba(255,255,255,0.9)' : 'rgba(15, 10, 34, 0.88)';
-        ctx.beginPath();
-        ctx.roundRect(pAnchor.x + 6, pAnchor.y - 8, tw, 16, 4);
-        ctx.fill();
-        ctx.fillStyle = '#d8b4fe';
-        ctx.fillText(tag, pAnchor.x + 10, pAnchor.y + 0.5);
-      }
-    }
   }
 
   _drawLiveSelectedTrack(ctx, flight, mat, cx, cy, R, isLight) {
@@ -2112,7 +2087,6 @@ export class Globe3D {
     const unitPaths = getAircraftUnitPaths();
     const useAltColor = this.options.altitudeColor;
     const defaultColor = isLight ? '#0369a1' : '#38bdf8';
-    const estColor = isLight ? '#9333ea' : '#c084fc';
     const selectedIcao = this.selectedIcao;
     const hoveredIcao = this.hoveredIcao;
 
@@ -2127,49 +2101,30 @@ export class Globe3D {
         for (let i = 0; i < count; i++) {
           const it = projected[i];
           const f = it.flight;
-          if (!it.hasSurface || f.estimated || f.icao24 === selectedIcao) continue;
+          if (!it.hasSurface || f.icao24 === selectedIcao) continue;
           if (f.squawk === '7700' || f.squawk === '7600' || f.squawk === '7500') continue;
           ctx.moveTo(it.surfaceX, it.surfaceY);
           ctx.lineTo(it.x, it.y);
           hasLiveDrops = true;
         }
         if (hasLiveDrops) ctx.stroke();
-
-        ctx.strokeStyle = 'rgba(192, 132, 252, 0.28)';
-        ctx.beginPath();
-        let hasEstDrops = false;
-        for (let i = 0; i < count; i++) {
-          const it = projected[i];
-          const f = it.flight;
-          if (!it.hasSurface || !f.estimated || f.icao24 === selectedIcao) continue;
-          ctx.moveTo(it.surfaceX, it.surfaceY);
-          ctx.lineTo(it.x, it.y);
-          hasEstDrops = true;
-        }
-        if (hasEstDrops) ctx.stroke();
         ctx.restore();
       }
 
       if (this.options.showTrails) {
         const buckets = this._trailBuckets;
         for (const arr of buckets.values()) arr.length = 0;
-        let hasEstTrails = false;
 
         for (let i = 0; i < count; i++) {
           const it = projected[i];
           const f = it.flight;
-          const isEst = Boolean(f.estimated);
-          const isEmg = !isEst && (f.squawk === '7700' || f.squawk === '7600' || f.squawk === '7500');
+          const isEmg = f.squawk === '7700' || f.squawk === '7600' || f.squawk === '7500';
           const c = isEmg
             ? '#ef4444'
-            : (isEst ? estColor : (useAltColor ? altitudeColor(f.altitudeFt || 0, isLight) : defaultColor));
+            : (useAltColor ? altitudeColor(f.altitudeFt || 0, isLight) : defaultColor);
           it.color = c;
 
           if (!it.hasTail || isEmg || f.icao24 === selectedIcao || f.icao24 === hoveredIcao) continue;
-          if (isEst) {
-            hasEstTrails = true;
-            continue;
-          }
           let b = buckets.get(c);
           if (!b) {
             b = [];
@@ -2192,21 +2147,6 @@ export class Globe3D {
           }
           ctx.stroke();
         }
-
-        if (hasEstTrails) {
-          ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = estColor;
-          ctx.globalAlpha = 0.36;
-          ctx.beginPath();
-          for (let i = 0; i < count; i++) {
-            const it = projected[i];
-            const f = it.flight;
-            if (!it.hasTail || !f.estimated || f.icao24 === selectedIcao || f.icao24 === hoveredIcao) continue;
-            ctx.moveTo(it.x, it.y);
-            ctx.lineTo(it.tailX, it.tailY);
-          }
-          ctx.stroke();
-        }
         ctx.restore();
       }
     }
@@ -2221,11 +2161,10 @@ export class Globe3D {
       const { flight, x, y, z, angle } = item;
       const isSelected = flight.icao24 === selectedIcao;
       const isHovered = flight.icao24 === hoveredIcao;
-      const isEstimated = Boolean(flight.estimated);
-      const isEmergency = !isEstimated && (flight.squawk === '7700' || flight.squawk === '7600' || flight.squawk === '7500');
+      const isEmergency = flight.squawk === '7700' || flight.squawk === '7600' || flight.squawk === '7500';
       const altFt = flight.altitudeFt || 0;
       const vrFpm = flight.verticalRateFpm || 0;
-      const isTakeoffClimb = !isEstimated && !flight.onGround && altFt < 8500 &&
+      const isTakeoffClimb = !flight.onGround && altFt < 8500 &&
         (vrFpm >= 450 || (altFt < 1200 && (flight.speedKts || 0) >= 85));
 
       const depthAlpha = Math.max(0.32, Math.min(1, (z + 0.25) * 1.15));
@@ -2233,7 +2172,7 @@ export class Globe3D {
         ? item.color
         : (isEmergency
           ? '#ef4444'
-          : (isEstimated ? estColor : (useAltColor ? altitudeColor(altFt, isLight) : defaultColor)));
+          : (useAltColor ? altitudeColor(altFt, isLight) : defaultColor));
 
       // Individual drop-lines for non-dense scenes or selected/emergency/takeoff aircraft
       if (item.hasSurface && (!dense || isSelected || isEmergency || (isTakeoffClimb && this.zoom >= 2.1))) {
@@ -2241,9 +2180,7 @@ export class Globe3D {
           ? 'rgba(239, 68, 68, 0.85)'
           : isSelected
             ? 'rgba(251, 191, 36, 0.72)'
-            : isEstimated
-              ? 'rgba(192, 132, 252, 0.28)'
-              : (isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(148, 210, 245, 0.18)');
+            : (isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(148, 210, 245, 0.18)');
         ctx.lineWidth = (isSelected || isEmergency) ? 1.2 : 0.75;
         ctx.beginPath();
         ctx.moveTo(item.surfaceX, item.surfaceY);
@@ -2259,13 +2196,10 @@ export class Globe3D {
       // Individual gradient wake trail for non-dense scenes or selected/hovered/emergency aircraft
       if (item.hasTail && (!dense || isSelected || isHovered || isEmergency)) {
         ctx.save();
-        if (isEstimated) {
-          ctx.setLineDash([3, 3]);
-        }
         const grad = ctx.createLinearGradient(x, y, item.tailX, item.tailY);
         grad.addColorStop(0, isEmergency ? '#ef4444' : (isSelected ? '#fbbf24' : color));
-        grad.addColorStop(1, isEstimated ? 'rgba(192, 132, 252, 0)' : 'rgba(56, 189, 248, 0)');
-        ctx.globalAlpha = (isSelected || isEmergency ? 0.85 : (isEstimated ? 0.52 : 0.42)) * depthAlpha;
+        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.globalAlpha = (isSelected || isEmergency ? 0.85 : 0.42) * depthAlpha;
         ctx.strokeStyle = grad;
         ctx.lineWidth = isSelected || isEmergency ? 2.0 : 1.15;
         ctx.beginPath();
@@ -2288,18 +2222,6 @@ export class Globe3D {
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.arc(x, y, baseSize + 6.5, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Subtle dashed ring for estimated aircraft when zoomed in (skip per-plane ring if > 2500 visible at low zoom)
-      if (isEstimated && !isSelected && !isHovered && this.zoom >= (count > 2500 ? 2.1 : 1.55)) {
-        ctx.save();
-        ctx.setLineDash([2.5, 2.5]);
-        ctx.strokeStyle = isLight ? 'rgba(147, 51, 234, 0.55)' : 'rgba(192, 132, 252, 0.52)';
-        ctx.lineWidth = 1.0;
-        ctx.beginPath();
-        ctx.arc(x, y, baseSize + 3.5, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }

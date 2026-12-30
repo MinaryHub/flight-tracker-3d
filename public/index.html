@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>AeroGlobe 3D — Global Live ADS-B Flight Tracker</title>
-  <meta name="description" content="Real-time global ADS-B aircraft tracker visualized on an interactive 3D globe with oceanic route estimation and live NOAA METAR weather." />
+  <meta name="description" content="Real-time global ADS-B aircraft tracker visualized on an interactive 3D globe with live NOAA METAR weather." />
   <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.json" />
@@ -28,7 +28,7 @@
         var base = api
           ? api.replace(/\/$/, '')
           : (window.location.hostname.endsWith('github.io') ? 'https://flight-tracker-3d-psi.vercel.app' : '');
-        window.__aeroglobeBootPromise = fetch(base + '/api/flights?provider=opensky&estimated=1&format=compact');
+        window.__aeroglobeBootPromise = fetch(base + '/api/flights?provider=opensky&format=compact');
       } catch (_) {}
     })();
   </script>
@@ -108,7 +108,6 @@
           <span class="legend-item"><i class="swatch" style="background:#2dd4bf"></i>15-28k</span>
           <span class="legend-item"><i class="swatch" style="background:#38bdf8"></i>28-37k</span>
           <span class="legend-item"><i class="swatch" style="background:#fbbf24"></i>37k+</span>
-          <span class="legend-item"><i class="swatch" style="background:#c084fc"></i><span data-i18n="legendEstimated">Est.</span></span>
         </div>
         <div class="mobile-cat-chips">
           <button type="button" class="legend-item legend-filter-btn" data-filter="heavy"><span data-i18n="filterHeavy">Heavy</span></button>
@@ -116,7 +115,6 @@
           <button type="button" class="legend-item legend-filter-btn" data-filter="prop"><span data-i18n="filterProp">Prop</span></button>
           <button type="button" class="legend-item legend-filter-btn" data-filter="heli"><span data-i18n="filterHeli">Heli</span></button>
           <button type="button" class="legend-item legend-filter-btn" data-filter="military"><span data-i18n="filterMilitary">Mil</span></button>
-          <button type="button" class="legend-item legend-filter-btn" data-filter="estimated"><span data-i18n="legendEstimated">Est.</span></button>
           <button type="button" class="legend-clear-btn mobile-clear-filter-btn hidden" data-i18n="filterClear">All ✕</button>
         </div>
       </div>
@@ -126,7 +124,6 @@
         <button type="button" class="toggle-btn active" id="toggle-trails" data-i18n="toggleTrails">Trails</button>
         <button type="button" class="toggle-btn active" id="toggle-places" data-i18n="togglePlaces">Places</button>
         <button type="button" class="toggle-btn active" id="toggle-airports" data-i18n="toggleAirports">Airports</button>
-        <button type="button" class="toggle-btn active est-toggle" id="toggle-estimated" data-i18n="toggleEstimated" data-i18n-title="toggleEstimatedTitle" title="Project real coastal ADS-B flights across oceanic blind spots along actual routes">Oceanic Est.</button>
         <button type="button" class="toggle-btn desktop-only-btn" id="zoom-in-btn" data-i18n-aria-label="zoomInAria" aria-label="Zoom in">+</button>
         <button type="button" class="toggle-btn desktop-only-btn" id="zoom-out-btn" data-i18n-aria-label="zoomOutAria" aria-label="Zoom out">−</button>
       </div>
@@ -150,7 +147,6 @@
           <span class="legend-item"><i class="swatch" style="background:#2dd4bf"></i>15-28k</span>
           <span class="legend-item"><i class="swatch" style="background:#38bdf8"></i>28-37k</span>
           <span class="legend-item"><i class="swatch" style="background:#fbbf24"></i>37k+</span>
-          <button type="button" class="legend-item legend-filter-btn" id="legend-estimated" data-filter="estimated" data-i18n-title="legendEstimatedTitle" title="Filter oceanic estimated flights only"><i class="swatch" style="background:#c084fc"></i><span data-i18n="legendEstimated">Est.</span></button>
         </div>
       </div>
       <div class="legend-row legend-icons-row">
