@@ -2,7 +2,7 @@ name: Keep Global ADS-B & Oceanic Harvester Fresh
 
 on:
   schedule:
-    # Staggered 5-minute schedules keep all 103 global hubs + 22 oceanic corridors warm in Upstash Redis & Vercel Edge 24/7
+    # Staggered 5-minute schedules keep all 155 global hubs + 22 oceanic corridors warm in Upstash Redis & Vercel Edge 24/7
     - cron: '1,16,31,46 * * * *'
     - cron: '6,21,36,51 * * * *'
     - cron: '11,26,41,56 * * * *'
@@ -29,7 +29,7 @@ jobs:
           BASE="${VERCEL_APP_URL%/}"
 
           harvest_wave() {
-            local pairs="${1:-21}"
+            local pairs="${1:-14}"
             local relay_opensky="${2:-0}"
             if [ -n "$CRON_SECRET" ]; then
               if [ "$relay_opensky" = "1" ]; then
@@ -64,22 +64,22 @@ jobs:
             curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&estimated=0&format=compact" -o /dev/null || true
           }
 
-          # Cycle 1: Full planet-wide fleet-type sweep (7 groups + /ladd + /pia) + ~110 hubs & oceanic corridors + Edge pre-warm
-          harvest_wave 22 1
+          # Cycle 1: Full planet-wide fleet-type sweep (7 groups + /ladd + /pia) + multi-hub & oceanic corridors + Edge pre-warm
+          harvest_wave 14 1
           warm_edge
-          sleep 22
-          harvest_wave 22 0
+          sleep 28
+          harvest_wave 14 0
           warm_edge
-          sleep 22
-          harvest_wave 21 0
+          sleep 28
+          harvest_wave 14 0
           warm_edge
 
-          # Cycles 2-4: Zero-decay gentle maintenance cycles every 3.5 minutes to bridge GitHub Actions cron jitter
+          # Cycles 2-4: Zero-decay gentle maintenance cycles every 3 minutes to bridge GitHub Actions cron jitter
           for cycle in 2 3 4; do
-            sleep 210
-            harvest_wave 20 1
+            sleep 180
+            harvest_wave 14 1
             warm_edge
-            sleep 22
-            harvest_wave 20 0
+            sleep 28
+            harvest_wave 14 0
             warm_edge
           done

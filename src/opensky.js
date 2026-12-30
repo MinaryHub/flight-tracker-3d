@@ -547,10 +547,10 @@ export class LiveAdsbClient {
     this.lastViewportFetchMs = 0;
     this.inFlightViewport = null;
 
-    // Strict global upstream rate guard (<= 1 req / 1.2s on adsb.fi, <= 1 req / 2.2s on adsb.lol cloud NAT IPs)
-    this.minProviderIntervalMs = Number(options.minProviderIntervalMs || 1200);
+    // Strict global upstream rate guard (<= 1 req / 1.6s on adsb.fi, <= 1 req / 2.6s on adsb.lol cloud NAT IPs)
+    this.minProviderIntervalMs = Number(options.minProviderIntervalMs || 1600);
     this.minAdsbLolIntervalMs = Number(
-      options.minAdsbLolIntervalMs ?? (options.minProviderIntervalMs ? this.minProviderIntervalMs : 2200)
+      options.minAdsbLolIntervalMs ?? (options.minProviderIntervalMs ? this.minProviderIntervalMs : 2600)
     );
     this.viewportCooldownMs = Number(options.viewportCooldownMs ?? (this.minProviderIntervalMs >= 100 ? 4000 : 0));
     this.lastAdsbFiCallMs = 0;
@@ -1260,13 +1260,13 @@ export class LiveAdsbClient {
 
       if (Date.now() >= (this.adsbFiBackoffUntilMs || 0)) {
         const waitFi = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbFiCallMs));
-        if (waitFi > 0 && waitFi <= 1300) await new Promise((r) => setTimeout(r, waitFi + 2));
+        if (waitFi > 0 && waitFi <= this.minProviderIntervalMs + 100) await new Promise((r) => setTimeout(r, waitFi + 15));
         resFi = await this.fetchAdsbFi(lat, lon, 250);
       }
 
       if (!resFi.ok && Date.now() >= (this.adsbLolBackoffUntilMs || 0)) {
-        const waitLol = Math.max(0, this.minProviderIntervalMs - (Date.now() - this.lastAdsbLolCallMs));
-        if (waitLol > 0 && waitLol <= 1300) await new Promise((r) => setTimeout(r, waitLol + 2));
+        const waitLol = Math.max(0, this.minAdsbLolIntervalMs - (Date.now() - this.lastAdsbLolCallMs));
+        if (waitLol > 0 && waitLol <= this.minAdsbLolIntervalMs + 100) await new Promise((r) => setTimeout(r, waitLol + 15));
         resLol = await this.fetchAdsbLol(lat, lon, 250);
       }
 
@@ -1394,7 +1394,7 @@ export class LiveAdsbClient {
         ? Math.max(0, this.minAdsbLolIntervalMs + 35 - (tCheck - this.lastAdsbLolCallMs))
         : 0;
       const waitMax = Math.max(waitFi, waitLol);
-      if (waitMax > 0 && waitMax <= 1650) {
+      if (waitMax > 0 && waitMax <= Math.max(this.minProviderIntervalMs, this.minAdsbLolIntervalMs) + 200) {
         await new Promise((r) => setTimeout(r, waitMax));
       }
     }
@@ -1471,7 +1471,7 @@ export class LiveAdsbClient {
       const waitFi = tCheck >= (this.adsbFiBackoffUntilMs || 0)
         ? Math.max(0, this.minProviderIntervalMs + 35 - (tCheck - this.lastAdsbFiCallMs))
         : 0;
-      if (waitFi > 0 && waitFi <= 1650) {
+      if (waitFi > 0 && waitFi <= this.minProviderIntervalMs + 200) {
         await new Promise((r) => setTimeout(r, waitFi));
       }
     }
@@ -1586,7 +1586,7 @@ export class LiveAdsbClient {
     for (const suffix of ['/ladd', '/pia']) {
       if (Date.now() < (this.adsbLolBackoffUntilMs || 0)) break;
       const waitMs = this.minAdsbLolIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
-      if (waitMs > 0 && waitMs <= 2400) {
+      if (waitMs > 0 && waitMs <= this.minAdsbLolIntervalMs + 200) {
         await new Promise((r) => setTimeout(r, waitMs));
       }
       const res = await this._fetchAdsbLolGlobalPath(suffix, 7000);
@@ -1611,7 +1611,7 @@ export class LiveAdsbClient {
     for (let i = 0; i < count; i++) {
       if (Date.now() < (this.adsbLolBackoffUntilMs || 0)) break;
       const waitMs = this.minAdsbLolIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
-      if (waitMs > 0 && waitMs <= 2400) {
+      if (waitMs > 0 && waitMs <= this.minAdsbLolIntervalMs + 200) {
         await new Promise((r) => setTimeout(r, waitMs));
       }
       const res = await this.fetchOneFleetTypeGroup();
@@ -1794,11 +1794,16 @@ export class LiveAdsbClient {
       }
 
       const interPairDelayMs = this.minProviderIntervalMs >= 100
-        ? Math.min(1300, this.minProviderIntervalMs + 35)
+        ? Math.min(2000, this.minProviderIntervalMs + 35)
         : Math.max(0, this.minProviderIntervalMs);
 
       for (let i = 0; i < count; i++) {
         const focusCell = i === 0 && includeFocus ? { lat: Number(lat), lon: Number(lon), _priority: true } : null;
+        if (includeFleetTypes && this.minAdsbLolIntervalMs <= 10 && this.lastAdsbLolCallMs > 0) {
+          while (Date.now() - this.lastAdsbLolCallMs < this.minAdsbLolIntervalMs) {
+            await new Promise((r) => setTimeout(r, 2));
+          }
+        }
         const nowTick = Date.now();
         const shouldSweepFleet = includeFleetTypes &&
           (nowTick - this.lastFleetSweepFullMs >= 45_000) &&
@@ -1832,11 +1837,15 @@ export class LiveAdsbClient {
         }
       }
 
-      if (includeFleetTypes && Date.now() - this.lastLaddPiaMs >= 90_000 && Date.now() >= (this.adsbLolBackoffUntilMs || 0)) {
+      if (!bypassLease && this.serverless && this.upstashUrl && this.upstashToken && count >= 6 && (includeFleetTypes || includeSpecial)) {
+        await this.renewHarvestLease(20);
+      }
+
+      if (includeFleetTypes && Date.now() - this.lastLaddPiaMs >= 120_000 && Date.now() >= (this.adsbLolBackoffUntilMs || 0)) {
         totalHarvested += await this._fetchLaddAndPiaFeeds().catch(() => 0);
       }
 
-      if (includeSpecial) {
+      if (includeSpecial && (this.minProviderIntervalMs < 100 || Date.now() - this.lastSpecialFeedMs >= 90_000)) {
         await this.fetchGlobalSpecialFeeds().catch(() => {});
       }
 
@@ -2438,13 +2447,13 @@ export class LiveAdsbClient {
       if (c.provider === 'adsbfi') {
         const waitMs = this.minProviderIntervalMs + cushionMs - (Date.now() - this.lastAdsbFiCallMs);
         if (waitMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(waitMs, 1600)));
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, this.minProviderIntervalMs + 200)));
         }
         this.lastAdsbFiCallMs = Date.now();
       } else if (c.provider === 'adsblol') {
         const waitMs = this.minAdsbLolIntervalMs + cushionMs - (Date.now() - this.lastAdsbLolCallMs);
         if (waitMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(waitMs, 2400)));
+          await new Promise((r) => setTimeout(r, Math.min(waitMs, this.minAdsbLolIntervalMs + 200)));
         }
         this.lastAdsbLolCallMs = Date.now();
       }

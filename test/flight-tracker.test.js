@@ -2955,7 +2955,7 @@ test('53. Zero-waterfall <head> __aeroglobeBootPromise prefetch, modulepreload, 
   assert.match(html, /\/api\/flights\?provider=opensky&estimated=1&format=compact/);
   assert.match(appJs, /window\.__aeroglobeBootPromise/);
   assert.match(appJs, /fetchBackendOnce\(\{\s*focus:\s*false,\s*isBootstrap:\s*true\s*\}\)/);
-  assert.match(keepaliveYml, /harvest_wave\s+21/);
+  assert.match(keepaliveYml, /harvest_wave\s+14/);
   assert.match(keepaliveYml, /warm_edge/);
 });
 

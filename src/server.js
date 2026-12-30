@@ -824,7 +824,7 @@ export function createRequestHandler(options = {}) {
           }
         }
 
-        const pairs = Math.max(1, Math.min(24, Number(reqUrl.searchParams.get('pairs') || 16)));
+        const pairs = Math.max(1, Math.min(24, Number(reqUrl.searchParams.get('pairs') || 14)));
         const includeFleetTypes = reqUrl.searchParams.get('fleet') !== '0' &&
           (Boolean(adsbClient.minProviderIntervalMs >= 100) || reqUrl.searchParams.get('fleet') === '1');
         let openSkyRefreshed = openSkyIngested > 0;
