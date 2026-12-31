@@ -689,6 +689,9 @@ export class LiveAdsbClient {
     this.lastLaddPiaMs = 0;
     this.openSkyIngestedCount = 0;
     this.lastOpenSkyIngestAt = null;
+    this.feederRelayIngestedCount = 0;
+    this.lastFeederRelayAt = null;
+    this.lastFeederRelaySource = null;
     this.priorityQueue = [];
     this.harvesterTimer = null;
     this.harvesterBusy = false;
@@ -1957,6 +1960,89 @@ export class LiveAdsbClient {
   }
 
   /**
+   * Ingest a whole-world readsb/aircraft.json snapshot pushed by a feeder relay
+   * (adsb.fi /v2/snapshot, adsb.lol re-api/?all_with_pos, AvioADSB /v1/aircraft, or local readsb).
+   * Strictly genuine transponder coordinates — zero estimation or dead-reckoning.
+   */
+  ingestAdsbSnapshotAircraft(rawList, { source = 'adsbfi', updatedAtMs = Date.now(), markFullGlobal = true } = {}) {
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      return { ingested: 0, source, totalHubFlights: this.hubFlights.size };
+    }
+    const stampMs = Number.isFinite(Number(updatedAtMs)) ? Number(updatedAtMs) : Date.now();
+    const nowSec = Math.floor(stampMs / 1000);
+    const cleanSource = ['adsbfi', 'adsblol', 'avioadsb', 'flyitaly', 'adsb-global', 'adsb-local'].includes(source)
+      ? source
+      : 'adsb-global';
+    const observed = [];
+    let ingested = 0;
+
+    for (let i = 0; i < rawList.length; i++) {
+      const item = rawList[i];
+      const isPreParsed = item && typeof item === 'object' && item.icao24 &&
+        typeof item.lat === 'number' && typeof item.lon === 'number' && item.altitudeFt !== undefined;
+      const flight = isPreParsed ? item : parseAdsbFiAircraft(item, nowSec, cleanSource);
+      if (!flight || flight.onGround || !Number.isFinite(flight.lat) || !Number.isFinite(flight.lon)) {
+        continue;
+      }
+
+      const existing = this.hubFlights.get(flight.icao24);
+      if (existing && existing.flight) {
+        const ef = existing.flight;
+        const incomingFreshEnough = (flight.lastContact || 0) >= (ef.lastContact || 0) - 2 ||
+          (stampMs - existing.fetchedAt > 15_000);
+        if (!incomingFreshEnough) continue;
+        const merged = {
+          ...ef,
+          ...flight,
+          lastContact: Math.max(ef.lastContact || 0, flight.lastContact || 0)
+        };
+        if (flight.aircraftType === 'ADS-B' && ef.aircraftType && ef.aircraftType !== 'ADS-B') {
+          merged.aircraftType = ef.aircraftType;
+          merged.aircraftLabel = ef.aircraftLabel || merged.aircraftLabel;
+        }
+        if ((!flight.registration || flight.registration === flight.icao24.toUpperCase()) && ef.registration) {
+          merged.registration = ef.registration;
+        }
+        if (!flight.category && ef.category) merged.category = ef.category;
+        if (!flight.year && ef.year) merged.year = ef.year;
+        if (!flight.iataFlight && ef.iataFlight) merged.iataFlight = ef.iataFlight;
+        if (!flight.airlineName && ef.airlineName) merged.airlineName = ef.airlineName;
+        if (!flight.isMilitary && ef.isMilitary) merged.isMilitary = true;
+        this.hubFlights.set(flight.icao24, { flight: merged, fetchedAt: Math.max(existing.fetchedAt, stampMs) });
+        observed.push(merged);
+        ingested++;
+      } else {
+        this.hubFlights.set(flight.icao24, { flight, fetchedAt: stampMs });
+        observed.push(flight);
+        ingested++;
+      }
+    }
+
+    const nowMs = Date.now();
+    for (const [key, entry] of this.hubFlights.entries()) {
+      const ttlMs = entry.flight?.oceanicContact
+        ? Math.max(this.hubRetentionMs, this.oceanicRetentionMs)
+        : this.hubRetentionMs;
+      if (nowMs - entry.fetchedAt > ttlMs) {
+        this.hubFlights.delete(key);
+      }
+    }
+
+    if (markFullGlobal && ingested > 0) {
+      for (let i = 0; i < GLOBAL_LIVE_HUBS.length; i++) {
+        this.scannedCells.add(GLOBAL_LIVE_HUBS[i].id);
+      }
+    }
+    if (typeof this.onFlightsObserved === 'function' && observed.length > 0) {
+      this.onFlightsObserved(observed, stampMs);
+    }
+    this.feederRelayIngestedCount = ingested;
+    this.lastFeederRelayAt = new Date(stampMs).toISOString();
+    this.lastFeederRelaySource = cleanSource;
+    return { ingested, source: cleanSource, totalHubFlights: this.hubFlights.size };
+  }
+
+  /**
    * Free real-time oceanic & long-range datalink harvester via AvioADSB (CC BY-NC 4.0).
    * Alternates /v1/adsc and /v1/acars?type=hfdl,satcom&limit=50 every 16m anonymous (<=90 req/day < 100/day limit)
    * or every 3m with a free contributor AVIOADSB_API_KEY. Strictly genuine FMS/datalink coordinates (zero estimation).
@@ -3061,6 +3147,11 @@ export class LiveAdsbClient {
       openSkyUnion: {
         lastIngestedCount: this.openSkyIngestedCount,
         lastIngestAt: this.lastOpenSkyIngestAt
+      },
+      feederRelay: {
+        lastIngestedCount: this.feederRelayIngestedCount,
+        lastIngestAt: this.lastFeederRelayAt,
+        lastSource: this.lastFeederRelaySource
       },
       avioAdsb: {
         enabled: this.enableAvioAdsb,

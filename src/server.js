@@ -377,7 +377,7 @@ export function createRequestHandler(options = {}) {
   const cronSecret = String(options.cronSecret ?? process.env.CRON_SECRET ?? '').trim();
   const cronLimiter = createIpRateLimiter({
     windowMs: 60_000,
-    max: options.cronRateLimitPerMin ?? 2
+    max: options.cronRateLimitPerMin ?? (cronSecret ? 6 : 2)
   });
   const cronMinIntervalMs = Number(options.cronMinIntervalMs ?? (options.adsbClient ? 0 : 20_000));
   let lastCronHarvestMs = 0;
@@ -764,6 +764,7 @@ export function createRequestHandler(options = {}) {
 
         await ensureHydrated();
         let openSkyIngested = 0;
+        let adsbSnapshotIngested = 0;
         if (req.method === 'POST') {
           try {
             const body = await readRequestJsonBody(req);
@@ -771,42 +772,63 @@ export function createRequestHandler(options = {}) {
               const ingestRes = adsbClient.ingestOpenSkyStates(body.openskyStates, body.updatedAt || Date.now());
               openSkyIngested = ingestRes?.ingested || 0;
             }
+            const adsbList = Array.isArray(body?.adsbAircraft)
+              ? body.adsbAircraft
+              : (Array.isArray(body?.ac) ? body.ac : (Array.isArray(body?.aircraft) ? body.aircraft : null));
+            if (adsbList && adsbList.length > 0 && typeof adsbClient.ingestAdsbSnapshotAircraft === 'function') {
+              const snapRes = adsbClient.ingestAdsbSnapshotAircraft(adsbList, {
+                source: String(body.source || 'adsbfi'),
+                updatedAtMs: body.updatedAt || Date.now(),
+                markFullGlobal: body.markFullGlobal !== false
+              });
+              adsbSnapshotIngested = snapRes?.ingested || 0;
+            }
           } catch {
             return sendJson(req, res, 400, { ok: false, error: 'Invalid POST ingestion payload' });
           }
         }
 
-        const pairs = Math.max(1, Math.min(24, Number(reqUrl.searchParams.get('pairs') || 14)));
-        const includeFleetTypes = reqUrl.searchParams.get('fleet') !== '0' &&
+        const rawPairsParam = reqUrl.searchParams.get('pairs');
+        const pushOnlyZeroPairs = req.method === 'POST' && rawPairsParam === '0' && (openSkyIngested > 0 || adsbSnapshotIngested > 0);
+        const pairs = pushOnlyZeroPairs ? 0 : Math.max(1, Math.min(24, Number(rawPairsParam || 14)));
+        const includeFleetTypes = !pushOnlyZeroPairs && reqUrl.searchParams.get('fleet') !== '0' &&
           (Boolean(adsbClient.minProviderIntervalMs >= 100) || reqUrl.searchParams.get('fleet') === '1');
         let openSkyRefreshed = openSkyIngested > 0;
-        let harvestResult = { pairsCompleted: 0, totalHarvested: 0, hubCount: 0, leasedByOther: false };
+        let harvestResult = {
+          pairsCompleted: 0,
+          totalHarvested: pushOnlyZeroPairs ? (adsbSnapshotIngested + openSkyIngested) : 0,
+          fleetGroupsCompleted: 0,
+          hubCount: adsbClient.hubFlights?.size || (adsbSnapshotIngested + openSkyIngested),
+          leasedByOther: false
+        };
 
-        const hasOpenSkyAuth = Boolean((adsbClient.clientId && adsbClient.clientSecret) || (adsbClient.username && adsbClient.password));
-        const openSkyTask = (!openSkyIngested && hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function')
-          ? adsbClient.fetchOpenSky().catch(() => null)
-          : Promise.resolve(null);
-        const hubBatchTask = typeof adsbClient.harvestServerlessBatch === 'function'
-          ? adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, includeFleetTypes, bypassLease: false })
-          : Promise.resolve(harvestResult);
+        if (!pushOnlyZeroPairs) {
+          const hasOpenSkyAuth = Boolean((adsbClient.clientId && adsbClient.clientSecret) || (adsbClient.username && adsbClient.password));
+          const openSkyTask = (!openSkyIngested && hasOpenSkyAuth && Date.now() >= (adsbClient.openSkyBackoffUntilMs || 0) && typeof adsbClient.fetchOpenSky === 'function')
+            ? adsbClient.fetchOpenSky().catch(() => null)
+            : Promise.resolve(null);
+          const hubBatchTask = typeof adsbClient.harvestServerlessBatch === 'function'
+            ? adsbClient.harvestServerlessBatch({ pairs, includeSpecial: true, includeFleetTypes, bypassLease: false })
+            : Promise.resolve(harvestResult);
 
-        const [osRes, batchRes] = await Promise.all([openSkyTask, hubBatchTask]);
-        if (batchRes) {
-          harvestResult = batchRes;
-        }
-        if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
-          openSkyRefreshed = true;
-          if (typeof adsbClient.ingestOpenSkyStates === 'function') {
-            const mergedOs = adsbClient.ingestOpenSkyStates(osRes.flights, osRes.updatedAt || Date.now());
-            openSkyIngested += mergedOs?.ingested || 0;
+          const [osRes, batchRes] = await Promise.all([openSkyTask, hubBatchTask]);
+          if (batchRes) {
+            harvestResult = batchRes;
           }
-          if (!harvestResult.totalHarvested) {
-            harvestResult.totalHarvested = osRes.flights.length;
-            harvestResult.hubCount = osRes.flights.length;
+          if (osRes?.ok && Array.isArray(osRes.flights) && osRes.flights.length > 0) {
+            openSkyRefreshed = true;
+            if (typeof adsbClient.ingestOpenSkyStates === 'function') {
+              const mergedOs = adsbClient.ingestOpenSkyStates(osRes.flights, osRes.updatedAt || Date.now());
+              openSkyIngested += mergedOs?.ingested || 0;
+            }
+            if (!harvestResult.totalHarvested) {
+              harvestResult.totalHarvested = osRes.flights.length;
+              harvestResult.hubCount = osRes.flights.length;
+            }
           }
         }
 
-        const persisted = (!harvestResult?.leasedByOther || openSkyIngested > 0)
+        const persisted = (!harvestResult?.leasedByOther || openSkyIngested > 0 || adsbSnapshotIngested > 0)
           ? await persistServerlessState(true)
           : false;
         snapshotCache.clear();
@@ -815,6 +837,7 @@ export function createRequestHandler(options = {}) {
           runtime: serverless ? 'vercel-serverless' : 'node-server',
           openSkyRefreshed,
           openSkyIngested,
+          adsbSnapshotIngested,
           ...harvestResult,
           persisted
         });

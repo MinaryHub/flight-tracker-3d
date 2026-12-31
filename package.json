@@ -7,7 +7,10 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "feeder:relay": "node scripts/feeder-relay.mjs",
+    "feeder:relay:once": "node scripts/feeder-relay.mjs --once",
+    "feeder:probe": "node scripts/feeder-relay.mjs --probe-only"
   },
   "engines": {
     "node": ">=20.0.0"

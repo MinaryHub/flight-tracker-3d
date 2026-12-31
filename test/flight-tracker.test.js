@@ -3212,6 +3212,179 @@ test('60. Plug-and-play whole-world feeder snapshot adapter (fetchFeederGlobalSn
   }
 });
 
+test('61. Turnkey whole-world feeder push ingestion (POST /api/cron/harvest?pairs=0 adsbAircraft) & scripts/feeder-relay.mjs 403 safety + OpenSky relay', async () => {
+  const zlib = await import('node:zlib');
+  const { createFeederRelay, slimReadsbAircraftForRelay } = await import('../scripts/feeder-relay.mjs');
+
+  // Part A: POST /api/cron/harvest?pairs=0 ingests gzipped whole-world adsbAircraft with 0 upstream Vercel calls & marks 155/155 hubs scanned
+  const origFetch = globalThis.fetch;
+  try {
+    let unexpectedUpstream = 0;
+    globalThis.fetch = async () => {
+      unexpectedUpstream++;
+      return { ok: true, status: 200, async json() { return { ac: [] }; } };
+    };
+
+    const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1, enableAvioAdsb: false });
+    const app = createRequestHandler({
+      serverless: true,
+      adsbClient: client,
+      cronSecret: 'feeder-push-secret'
+    });
+    const invokePost = (url, headers = {}, rawBody = Buffer.alloc(0)) => new Promise((resolve) => {
+      const chunks = [];
+      const req = {
+        method: 'POST',
+        url,
+        headers: { host: 'aeroglobe.vercel.app', ...headers },
+        socket: { remoteAddress: '5.5.5.5' },
+        body: rawBody
+      };
+      const res = {
+        status: 200,
+        headers: {},
+        writeHead(s, h) { this.status = s; this.headers = h || {}; },
+        end(body) {
+          if (body) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body));
+          resolve({ status: this.status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        }
+      };
+      app.handler(req, res, { waitUntil: () => {} });
+    });
+
+    try {
+      const rawAc = [
+        { hex: '71fa10', flight: 'KAL085 ', r: 'HL8359', t: 'A359', lat: 37.46, lon: 126.44, alt_baro: 36000, gs: 495, track: 62 },
+        { hex: '40fa11', flight: 'BAW007 ', r: 'G-XLEB', t: 'A388', lat: 51.47, lon: -0.45, alt_baro: 38000, gs: 505, track: 88 },
+        { hex: '71fa99', flight: 'TAXI01 ', lat: 37.46, lon: 126.44, alt_baro: 'ground', gs: 12, track: 90 }
+      ];
+      const slim = slimReadsbAircraftForRelay(rawAc);
+      assert.equal(slim.length, 2, 'slimReadsbAircraftForRelay must strip parked/taxiing ground aircraft');
+
+      const gzPayload = zlib.gzipSync(Buffer.from(JSON.stringify({
+        updatedAt: Date.now(),
+        source: 'adsbfi',
+        adsbAircraft: slim
+      }), 'utf8'));
+
+      const pushRes = await invokePost(
+        '/api/cron/harvest?pairs=0',
+        { authorization: 'Bearer feeder-push-secret', 'content-encoding': 'gzip', 'content-type': 'application/json' },
+        gzPayload
+      );
+      assert.equal(pushRes.status, 200);
+      assert.equal(pushRes.json.ok, true);
+      assert.equal(pushRes.json.adsbSnapshotIngested, 2);
+      assert.equal(pushRes.json.pairsCompleted, 0, 'Push-only pairs=0 must skip redundant serverless hub harvest');
+      assert.equal(unexpectedUpstream, 0, 'Push-only pairs=0 must perform 0 upstream API calls from Vercel');
+      assert.equal(client.scannedCells.size, GLOBAL_LIVE_HUBS.length, 'Whole-world push must mark all 155 hubs scanned');
+      assert.equal(client.hubFlights.get('71fa10')?.flight.aircraftType, 'A359');
+      assert.equal(client.hubFlights.get('71fa10')?.flight.registration, 'HL8359');
+      assert.equal(client.getStatus().feederRelay.lastIngestedCount, 2);
+      assert.equal(client.getStatus().feederRelay.lastSource, 'adsbfi');
+    } finally {
+      app.close();
+    }
+
+    // Part B: createFeederRelay permanently disables 403 feeder endpoint on 1st tick (0 repeat 403 spam) and gzips unlocked snapshot
+    let lolCalls = 0;
+    let fiCalls = 0;
+    const pushedBodies = [];
+    const mockFetchA = async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('re-api.adsb.lol')) {
+        lolCalls++;
+        return { ok: false, status: 403, headers: new Headers(), async text() { return 'feeder only'; } };
+      }
+      if (s.includes('opendata.adsb.fi/api/v2/snapshot')) {
+        fiCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              aircraft: [
+                { hex: 'a10001', flight: 'UAL901 ', t: 'B77W', lat: 37.6, lon: -122.4, alt_baro: 35000, gs: 490, track: 310 }
+              ]
+            };
+          }
+        };
+      }
+      if (s.includes('/api/cron/harvest?pairs=0')) {
+        assert.equal(opts.headers['Content-Encoding'], 'gzip');
+        assert.equal(opts.headers.Authorization, 'Bearer test-sec');
+        pushedBodies.push(JSON.parse(zlib.gunzipSync(opts.body).toString('utf8')));
+        return { ok: true, status: 200, async json() { return { ok: true, hubCount: 1 }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    const relayA = createFeederRelay({
+      targetBaseUrl: 'https://aeroglobe.example',
+      cronSecret: 'test-sec',
+      enableOpenSky: false,
+      fetchImpl: mockFetchA
+    });
+    const tick1 = await relayA.runOnce();
+    assert.equal(tick1.ok, true);
+    assert.equal(tick1.source, 'adsbfi');
+    assert.equal(tick1.adsbCount, 1);
+    assert.equal(lolCalls, 1);
+    assert.equal(fiCalls, 1);
+    assert.equal(pushedBodies[0].adsbAircraft.length, 1);
+
+    // Second tick must NOT re-call the 403-disabled re-api.adsb.lol endpoint
+    const tick2 = await relayA.runOnce();
+    assert.equal(tick2.ok, true);
+    assert.equal(lolCalls, 1, 'Disabled 403 feeder endpoint must never be called again in session');
+    assert.equal(fiCalls, 2);
+
+    // Part C: When both feeder snapshot endpoints return 403 (no hardware antenna), relay cleanly pushes residential OpenSky states
+    const pushedB = [];
+    const mockFetchB = async (url, opts = {}) => {
+      const s = String(url);
+      if (s.includes('re-api.adsb.lol') || s.includes('opendata.adsb.fi/api/v2/snapshot')) {
+        return { ok: false, status: 403, headers: new Headers(), async text() { return 'feeder only'; } };
+      }
+      if (s.includes('opensky-network.org/api/states/all')) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              states: [
+                ['71be99', 'KAL099  ', 'Republic of Korea', nowSec, nowSec, 127.0, 37.5, 10600, false, 240, 80, 0, null, 10700, '1000', false, 0]
+              ]
+            };
+          }
+        };
+      }
+      if (s.includes('/api/cron/harvest?pairs=0')) {
+        pushedB.push(JSON.parse(zlib.gunzipSync(opts.body).toString('utf8')));
+        return { ok: true, status: 200, async json() { return { ok: true, openSkyIngested: 1, hubCount: 1 }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    const relayB = createFeederRelay({
+      targetBaseUrl: 'https://aeroglobe.example',
+      cronSecret: 'test-sec',
+      enableOpenSky: true,
+      fetchImpl: mockFetchB
+    });
+    const resB = await relayB.runOnce({ forceOpenSky: true });
+    assert.equal(resB.ok, true);
+    assert.equal(resB.adsbCount, 0);
+    assert.equal(resB.openSkyCount, 1);
+    assert.deepEqual(resB.disabledCandidates.sort(), ['adsbfi', 'adsblol']);
+    assert.equal(pushedB[0].openskyStates.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+
 
 
 
