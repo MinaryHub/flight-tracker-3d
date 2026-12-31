@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseOpenSkyStateVector,
   parseAdsbFiAircraft,
+  parseAvioAdsbDatalinkPayload,
   haversineKm,
   LiveAdsbClient,
   GLOBAL_LIVE_HUBS,
@@ -2147,7 +2148,7 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v12/);
+  assert.match(swJs, /aeroglobe-static-v13/);
 });
 
 test('46. OCEANIC_CORRIDOR_HUBS interleaving and 25-min Satcom ADS-C/HFDL pure-live retention preserve exact transponder coordinates', async () => {
@@ -2932,6 +2933,285 @@ test('57. 25,000-flight gz: Gzip-Base64 Redis persistence in LiveAdsbClient (20k
     globalThis.fetch = origFetch;
   }
 });
+
+test('58. AvioADSB oceanic datalink parser & harvester (ADS-C + HFDL/SATCOM, zero estimation, fresher ADS-B preservation, compact round-trip & attribution)', async () => {
+  const fs = await import('node:fs');
+  const nowSec = 1_750_000_000;
+
+  // Part A: Parse /v1/adsc reports[] with earth_ref, air_ref.mach, meteo
+  const adscParsed = parseAvioAdsbDatalinkPayload({
+    reports: [
+      {
+        hex: '71bf01',
+        tail: 'HL7644',
+        t: 'B748',
+        desc: 'BOEING 747-8',
+        flight: 'KAL011',
+        received: nowSec - 120,
+        adsc: {
+          lat: 48.2512,
+          lon: -165.4123,
+          alt_ft: 36000,
+          timestamp: nowSec - 120,
+          flight_id: 'KAL011',
+          earth_ref: { true_track: 71.4, ground_speed_kt: 512, vertical_rate_fpm: 0 },
+          air_ref: { true_heading: 69.0, mach: 0.855 },
+          meteo: { wind_speed_kt: 92, wind_dir: 265, temp_c: -54.2 }
+        }
+      },
+      // Stale (>25m) report must be skipped
+      {
+        hex: '71bf02',
+        flight: 'KAL999',
+        adsc: { lat: 45.0, lon: -160.0, alt_ft: 35000, timestamp: nowSec - 2000 }
+      }
+    ]
+  }, nowSec);
+
+  assert.equal(adscParsed.length, 1);
+  assert.equal(adscParsed[0].icao24, '71bf01');
+  assert.equal(adscParsed[0].source, 'avioadsb');
+  assert.equal(adscParsed[0].positionSource, 'ADSC');
+  assert.equal(adscParsed[0].oceanicContact, true);
+  assert.equal(adscParsed[0].lat, 48.2512);
+  assert.equal(adscParsed[0].lon, -165.4123);
+  assert.equal(adscParsed[0].mach, 0.855);
+  assert.equal(adscParsed[0].windSpeedKts, 92);
+  assert.equal(adscParsed[0].oat, -54.2);
+
+  // Part B: Parse /v1/acars?type=hfdl,satcom messages[] with hex + callsign-to-ICAO resolution & skipping unknown hexless entries
+  const csMap = new Map([['CCA142', '780a12']]);
+  const acarsParsed = parseAvioAdsbDatalinkPayload({
+    messages: [
+      { type: 'satcom', hex: '4077aa', flight: 'BAW117', lat: 53.12, lon: -35.88, alt: 37000, timestamp: nowSec - 180 },
+      { type: 'hfdl', flight: 'CCA142', lat: 44.5, lon: 168.2, alt: 35000, timestamp: nowSec - 90 },
+      { type: 'hfdl', flight: 'UNKNOWN9', lat: 41.0, lon: 170.0, alt: 34000, timestamp: nowSec - 60 }
+    ]
+  }, nowSec, csMap);
+
+  assert.equal(acarsParsed.length, 2, 'Should keep hex entry + resolved callsign entry, skipping unresolved hexless entry');
+  assert.equal(acarsParsed.find((f) => f.icao24 === '4077aa')?.positionSource, 'SATCOM');
+  assert.equal(acarsParsed.find((f) => f.icao24 === '780a12')?.positionSource, 'HFDL');
+
+  // Part C: fetchAvioAdsbDatalink merges oceanic contacts without overwriting fresher ADS-B contact & zero dead-reckoning
+  const origFetch = globalThis.fetch;
+  try {
+    const called = [];
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      called.push(s);
+      const liveNowSec = Math.floor(Date.now() / 1000);
+      if (s.includes('/v1/adsc')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              reports: [
+                {
+                  hex: '71bf01',
+                  tail: 'HL7644',
+                  t: 'B748',
+                  flight: 'KAL011',
+                  adsc: { lat: 48.2512, lon: -165.4123, alt_ft: 36000, timestamp: liveNowSec - 120, earth_ref: { ground_speed_kt: 512, true_track: 71 } }
+                },
+                {
+                  hex: 'a12345',
+                  flight: 'UAL001',
+                  adsc: { lat: 37.1, lon: -122.5, alt_ft: 35000, timestamp: liveNowSec - 300 }
+                }
+              ]
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const client = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1, enableAvioAdsb: true });
+    const liveNowSec = Math.floor(Date.now() / 1000);
+    // Pre-seed fresher ADS-B contact for a12345 (10s ago vs 300s ago ADS-C)
+    client.hubFlights.set('a12345', {
+      fetchedAt: Date.now() - 10_000,
+      flight: { icao24: 'a12345', callsign: 'UAL001', lat: 37.62, lon: -122.38, altitudeFt: 35000, speedKts: 470, heading: 280, source: 'adsbfi', positionSource: 'ADS-B', lastContact: liveNowSec - 10 }
+    });
+
+    const avioRes = await client.fetchAvioAdsbDatalink({ force: true });
+    assert.equal(avioRes.ok, true);
+    assert.equal(avioRes.endpoint, 'adsc');
+    assert.equal(avioRes.count, 2);
+    assert.equal(avioRes.mergedCount, 1, 'Should merge new oceanic aircraft without overwriting fresher ADS-B contact');
+    assert.ok(called[0].includes('avioadsb.org/v1/adsc'));
+    assert.equal(client.hubFlights.get('a12345').flight.lat, 37.62, 'Fresher ADS-B position must be preserved');
+
+    const snap = client._getHubSnapshot();
+    const oceanic = snap.find((f) => f.icao24 === '71bf01');
+    assert.ok(oceanic);
+    assert.equal(oceanic.lat, 48.2512, 'Exact received ADS-C latitude preserved with zero dead-reckoning');
+    assert.equal(oceanic.lon, -165.4123, 'Exact received ADS-C longitude preserved with zero dead-reckoning');
+
+    // Part D: Compact tuple round-trip for source: 'avioadsb' + CC BY-NC 4.0 attribution in public/index.html
+    const row = encodeFlightCompactRow(oceanic);
+    const decoded = decodeFlightCompactRow(row);
+    assert.equal(decoded.source, 'avioadsb');
+    assert.equal(decoded.positionSource, 'ADSC');
+    assert.equal(decoded.oceanicContact, true);
+
+    const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+    assert.match(html, /https:\/\/avioadsb\.org/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('59. Keyless adsb.lol quota conservation (<500/day), optional ADSBLOL_API_KEY header injection, and cold-boot fleet Group 0 parallel seed', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const calls = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      const s = String(url);
+      calls.push({ url: s, headers: opts.headers || {} });
+      if (s.includes('api.adsb.lol/v2/type/')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ac: [
+                { hex: '71e001', flight: 'KAL001 ', t: 'B77W', lat: 37.5, lon: 126.9, alt_baro: 35000, gs: 490, track: 85 },
+                { hex: '40e002', flight: 'BAW002 ', t: 'A359', lat: 51.5, lon: -0.4, alt_baro: 37000, gs: 500, track: 270 }
+              ]
+            };
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ac: [{ hex: '71e003', flight: 'AAR201 ', t: 'A321', lat: 37.46, lon: 126.44, alt_baro: 28000, gs: 430, track: 180 }]
+          };
+        }
+      };
+    };
+
+    // Part A: Cold-boot fetchLiveFlights runs adsb.fi local seed + adsb.lol global fleet Group 0 in 2 parallel calls
+    const cold = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1, enableAvioAdsb: false });
+    const coldRes = await cold.fetchLiveFlights({ lat: 37.5, lon: 126.9, scheduleBackground: () => {} });
+    assert.equal(coldRes.ok, true);
+    assert.equal(calls.length, 2, 'Cold boot must execute exact 2 synchronous calls');
+    assert.ok(calls.some((c) => c.url.includes('opendata.adsb.fi/api/v3/lat/')), 'Expected adsb.fi local hub seed');
+    assert.ok(calls.some((c) => c.url.includes('api.adsb.lol/v2/type/')), 'Expected adsb.lol planet-wide fleet Group 0 seed');
+
+    // Part B: Warm keyless client (>=2500 hubs) caps fleet sweeps to 2 per batch & routes remaining cells to adsb.fi (0 adsb.lol /point/ calls)
+    calls.length = 0;
+    const warmKeyless = new LiveAdsbClient({
+      serverless: true,
+      minProviderIntervalMs: 100,
+      minAdsbLolIntervalMs: 100,
+      enableAvioAdsb: false
+    });
+    const now = Date.now();
+    for (let i = 0; i < 2600; i++) {
+      const hex = (0x600000 + i).toString(16);
+      warmKeyless.hubFlights.set(hex, {
+        fetchedAt: now,
+        flight: { icao24: hex, callsign: `TST${i}`, lat: 37.5, lon: 126.9, altitudeFt: 35000, speedKts: 470, heading: 90 }
+      });
+    }
+    const batch = await warmKeyless.harvestServerlessBatch({ pairs: 4, includeFleetTypes: true, includeSpecial: false });
+    assert.equal(batch.pairsCompleted, 4);
+    assert.equal(batch.fleetGroupsCompleted, 2, 'Warm keyless batch must cap adsb.lol fleet calls to 2 to stay under 500/day');
+    const lolTypeCalls = calls.filter((c) => c.url.includes('api.adsb.lol/v2/type/')).length;
+    const lolPointCalls = calls.filter((c) => c.url.includes('api.adsb.lol/v2/point/')).length;
+    const fiPointCalls = calls.filter((c) => c.url.includes('opendata.adsb.fi/api/v3/lat/')).length;
+    assert.equal(lolTypeCalls, 2);
+    assert.equal(lolPointCalls, 0, 'Keyless mode must spend 0 adsb.lol calls on 250NM point queries');
+    assert.equal(fiPointCalls, 4, 'All 4 geographic hubs must be routed to adsb.fi (86,400/day)');
+
+    // Part C: ADSBLOL_API_KEY injects x-api-key header on adsb.lol requests
+    calls.length = 0;
+    const keyed = new LiveAdsbClient({ serverless: true, minProviderIntervalMs: 1, adsbLolApiKey: 'test-lol-key-99', enableAvioAdsb: false });
+    await keyed.fetchOneFleetTypeGroup();
+    keyed.lastAdsbLolCallMs = 0;
+    await keyed.fetchAdsbLol(37.5, 126.9, 250);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].headers['x-api-key'], 'test-lol-key-99');
+    assert.equal(calls[1].headers['x-api-key'], 'test-lol-key-99');
+    assert.equal(keyed.getStatus().adsbLolKeyConfigured, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('60. Plug-and-play whole-world feeder snapshot adapter (fetchFeederGlobalSnapshot), parallel browser OpenSky union, and non-overlapping 10m keepalive cron', async () => {
+  const fs = await import('node:fs');
+  const origFetch = globalThis.fetch;
+  try {
+    let snapCalls = 0;
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('opendata.adsb.fi/api/v2/snapshot')) {
+        snapCalls++;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              aircraft: [
+                { hex: '71fa01', flight: 'KAL081 ', t: 'A388', lat: 37.5, lon: 126.9, alt_baro: 38000, gs: 510, track: 65 },
+                { hex: 'a0fa02', flight: 'DAL100 ', t: 'B763', lat: 40.7, lon: -74.0, alt_baro: 34000, gs: 460, track: 250 }
+              ]
+            };
+          }
+        };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    };
+
+    const client = new LiveAdsbClient({
+      serverless: true,
+      adsbFiFeederSnapshot: true,
+      feederSnapshotIntervalMs: 32_000,
+      enableAvioAdsb: false
+    });
+    assert.equal(client.hasFeederGlobalSnapshot(), true);
+    assert.equal(client.getStatus().feederGlobalEnabled, true);
+
+    const first = await client.fetchLiveFlights({ provider: 'opensky' });
+    assert.equal(first.ok, true);
+    assert.equal(first.cached, false);
+    assert.equal(first.flights.length, 2);
+    assert.equal(first.scanProgress.completed, GLOBAL_LIVE_HUBS.length);
+    assert.equal(snapCalls, 1);
+
+    // Second call within 32s returns cached whole-world snapshot with 0 extra upstream requests
+    const second = await client.fetchLiveFlights({ provider: 'opensky' });
+    assert.equal(second.ok, true);
+    assert.equal(second.cached, true);
+    assert.equal(snapCalls, 1);
+
+    // harvestServerlessBatch short-circuits via feeder snapshot in 1 step
+    const hBatch = await client.harvestServerlessBatch({ pairs: 10, includeFleetTypes: true, includeSpecial: true });
+    assert.equal(hBatch.feederGlobal, true);
+    assert.equal(hBatch.pairsCompleted, 1);
+    assert.equal(snapCalls, 1);
+
+    // Verify browser parallel OpenSky union bootstrap & non-overlapping 10m keepalive cron
+    const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+    const keepaliveYml = fs.readFileSync(new URL('../.github/workflows/keepalive.yml', import.meta.url), 'utf8');
+    const unionCallIdx = appJs.indexOf('scheduleOpenSkyUnionSupplement({ immediate: true })');
+    const bootCallIdx = appJs.indexOf('fetchBackendOnce({ focus: false, isBootstrap: true })');
+    assert.ok(unionCallIdx > 0 && bootCallIdx > 0 && unionCallIdx < bootCallIdx, 'Expected browser OpenSky union to start in parallel before Edge bootstrap');
+    assert.match(appJs, /OPENSKY_UNION_TRY_KEY/);
+    assert.match(keepaliveYml, /cron:\s*'\*\/10 \* \* \* \*'/);
+    assert.match(keepaliveYml, /timeout-minutes:\s*6/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
 

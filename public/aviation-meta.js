@@ -616,7 +616,8 @@ const COMPACT_SOURCES = [
   'flyitaly',
   'estimated-route',
   'estimated-track',
-  'adsb-local'
+  'adsb-local',
+  'avioadsb'
 ];
 
 const COMPACT_SOURCE_TO_INDEX = new Map(COMPACT_SOURCES.map((s, idx) => [s, idx]));

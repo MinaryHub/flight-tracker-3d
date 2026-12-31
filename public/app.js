@@ -1338,7 +1338,11 @@ function renderFlightDetail() {
   // Source & Signal Age
   document.getElementById('detail-source').textContent = f.source === 'adsblol'
     ? 'adsb.lol Live ADS-B'
-    : (f.source === 'adsbfi' ? 'adsb.fi Open Data' : (f.source === 'flyitaly' ? 'FlyItalyADSB' : 'OpenSky Network'));
+    : (f.source === 'adsbfi'
+      ? 'adsb.fi Open Data'
+      : (f.source === 'avioadsb'
+        ? 'AvioADSB Oceanic Datalink'
+        : (f.source === 'flyitaly' ? 'FlyItalyADSB' : 'OpenSky Network')));
   document.getElementById('detail-contact-age').textContent = formatAge(f.lastContact);
 
   // Core Telemetry Grid
@@ -1478,6 +1482,7 @@ function pruneClientCaches(activeFlights) {
 }
 
 const OPENSKY_UNION_TS_KEY = 'aeroglobe_os_union_at';
+const OPENSKY_UNION_TRY_KEY = 'aeroglobe_os_union_try_at';
 const OPENSKY_UNION_CACHE_KEY = 'aeroglobe_os_union_v1';
 let openSkyUnionTimer = null;
 
@@ -1534,17 +1539,25 @@ function hydrateOpenSkySupplementMap(flights, syncedAt) {
   return state.openSkySupplement.size > 0;
 }
 
-function scheduleOpenSkyUnionSupplement() {
+function scheduleOpenSkyUnionSupplement({ immediate = false } = {}) {
   if (openSkyUnionTimer) return;
 
   const applySupplementToLive = () => {
-    if (!state.backendAvailable || state.provider !== 'opensky' || state.rawFlights.length === 0) return;
+    if (state.provider !== 'opensky' || state.openSkySupplement.size === 0) return;
     const nowMs = performance.now();
+    const prevLen = state.rawFlights.length;
     const combined = mergeOpenSkySupplement(state.rawFlights);
-    if (combined.length !== state.rawFlights.length) {
+    if (combined.length === 0) return;
+    if (combined.length !== prevLen || prevLen === 0) {
       captureSmoothBlends(combined, nowMs);
       state.rawFlights = combined;
       state.lastSyncMs = nowMs;
+      if (prevLen === 0) {
+        state.activeSource = 'opensky';
+        statusDotEl.className = 'status-dot';
+        sourceLabelEl.textContent = formatSourceTitle('opensky', null);
+        liveNoticeEl.classList.add('hidden');
+      }
       applySearchFilter();
     }
   };
@@ -1565,12 +1578,16 @@ function scheduleOpenSkyUnionSupplement() {
   }
 
   const runOnce = async () => {
-    if (document.hidden || !state.backendAvailable || state.provider !== 'opensky') return;
+    if (document.hidden || state.provider !== 'opensky') return;
     const now = Date.now();
     try {
-      const lastGlobal = Number(window.localStorage?.getItem(OPENSKY_UNION_TS_KEY) || 0);
-      if (lastGlobal > 0 && now - lastGlobal < 110_000) return;
-      window.localStorage?.setItem(OPENSKY_UNION_TS_KEY, String(now));
+      const lastTry = Number(window.localStorage?.getItem(OPENSKY_UNION_TRY_KEY) || 0);
+      if (lastTry > 0 && now - lastTry < 20_000) return;
+      if (state.openSkySupplement.size > 0) {
+        const lastGlobal = Number(window.localStorage?.getItem(OPENSKY_UNION_TS_KEY) || 0);
+        if (lastGlobal > 0 && now - lastGlobal < 110_000) return;
+      }
+      window.localStorage?.setItem(OPENSKY_UNION_TRY_KEY, String(now));
     } catch {
       // Proceed without cross-tab storage lock
     }
@@ -1578,6 +1595,11 @@ function scheduleOpenSkyUnionSupplement() {
       const res = await liveClient.fetchOpenSky(false);
       if (res?.ok && Array.isArray(res.flights) && res.flights.length > 0) {
         const stamp = res.updatedAt || Date.now();
+        try {
+          window.localStorage?.setItem(OPENSKY_UNION_TS_KEY, String(Date.now()));
+        } catch {
+          // Optional cross-tab rate-limit timestamp
+        }
         if (hydrateOpenSkySupplementMap(res.flights, stamp)) {
           try {
             window.sessionStorage?.setItem(OPENSKY_UNION_CACHE_KEY, JSON.stringify({
@@ -1608,7 +1630,7 @@ function scheduleOpenSkyUnionSupplement() {
     }
   };
 
-  setTimeout(() => { runOnce(); }, 2200);
+  setTimeout(() => { runOnce(); }, immediate ? 150 : 1200);
   openSkyUnionTimer = setInterval(() => { runOnce(); }, 125_000);
 }
 
@@ -2581,6 +2603,9 @@ async function init() {
     : (window.location.hostname.endsWith('github.io') ? DEFAULT_REMOTE_API_BASE.replace(/\/$/, '') : '');
   statusDotEl.className = 'status-dot warn';
   sourceLabelEl.textContent = t('srcLoading');
+
+  // Fire browser residential-IP OpenSky union in parallel (t=150ms) with Edge /api/flights bootstrap (0 server quota)
+  scheduleOpenSkyUnionSupplement({ immediate: true });
 
   const boot = await fetchBackendOnce({ focus: false, isBootstrap: true });
   clearTimeout(geoFallbackTimer);

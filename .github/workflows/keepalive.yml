@@ -2,10 +2,8 @@ name: Keep Global Live ADS-B Harvester Fresh
 
 on:
   schedule:
-    # Staggered 5-minute schedules keep all 155 global hubs + 22 oceanic corridors warm in Upstash Redis & Vercel Edge 24/7
-    - cron: '1,16,31,46 * * * *'
-    - cron: '6,21,36,51 * * * *'
-    - cron: '11,26,41,56 * * * *'
+    # Clean non-overlapping 10-minute schedule (2 waves ~80s total, zero queue saturation, 15m pure-live Redis retention)
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -15,9 +13,9 @@ concurrency:
 jobs:
   keepalive:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 6
     steps:
-      - name: Multi-cycle global fleet-type, 155-hub & oceanic ADS-B harvest + Edge CDN pre-warm
+      - name: Two-wave global OpenSky relay, fleet-type, 155-hub, AvioADSB oceanic datalink & Edge CDN pre-warm
         env:
           VERCEL_APP_URL: ${{ secrets.VERCEL_APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -31,6 +29,7 @@ jobs:
           harvest_wave() {
             local pairs="${1:-14}"
             local relay_opensky="${2:-0}"
+            local fleet="${3:-1}"
             if [ -n "$CRON_SECRET" ]; then
               if [ "$relay_opensky" = "1" ]; then
                 rm -f /tmp/os_raw.json /tmp/os_post.json.gz
@@ -43,7 +42,7 @@ jobs:
                       -H "Content-Type: application/json" \
                       -H "Content-Encoding: gzip" \
                       --data-binary @/tmp/os_post.json.gz \
-                      "${BASE}/api/cron/harvest?pairs=${pairs}&fleet=1"; then
+                      "${BASE}/api/cron/harvest?pairs=${pairs}&fleet=${fleet}"; then
                       echo ""
                       return 0
                     fi
@@ -52,10 +51,10 @@ jobs:
               fi
               curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 58 \
                 -H "Authorization: Bearer ${CRON_SECRET}" \
-                "${BASE}/api/cron/harvest?pairs=${pairs}&fleet=1" && echo "" || true
+                "${BASE}/api/cron/harvest?pairs=${pairs}&fleet=${fleet}" && echo "" || true
             else
               curl -fsS --retry 2 --retry-delay 5 --retry-all-errors --max-time 58 \
-                "${BASE}/api/cron/harvest?pairs=${pairs}&fleet=1" && echo "" || true
+                "${BASE}/api/cron/harvest?pairs=${pairs}&fleet=${fleet}" && echo "" || true
             fi
           }
 
@@ -63,22 +62,10 @@ jobs:
             curl -fsS --compressed --max-time 15 "${BASE}/api/flights?provider=opensky&format=compact" -o /dev/null || true
           }
 
-          # Cycle 1: Full planet-wide fleet-type sweep (7 groups + /ladd + /pia) + multi-hub & oceanic corridors + Edge pre-warm
-          harvest_wave 14 1
+          # Wave 1: OpenSky global relay + adsb.lol fleet-type sweep + adsb.fi hubs + AvioADSB oceanic datalink + Edge pre-warm
+          harvest_wave 14 1 1
           warm_edge
-          sleep 28
-          harvest_wave 14 0
+          sleep 26
+          # Wave 2: Additional adsb.fi geographic & oceanic corridor hubs (0 adsb.lol calls) + Edge pre-warm
+          harvest_wave 14 0 0
           warm_edge
-          sleep 28
-          harvest_wave 14 0
-          warm_edge
-
-          # Cycles 2-4: Zero-decay gentle maintenance cycles every 3 minutes to bridge GitHub Actions cron jitter
-          for cycle in 2 3 4; do
-            sleep 180
-            harvest_wave 14 1
-            warm_edge
-            sleep 28
-            harvest_wave 14 0
-            warm_edge
-          done
