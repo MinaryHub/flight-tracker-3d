@@ -273,20 +273,42 @@ const AIRLINES_ICAO = {
   RAM: { iata: 'AT', ko: '로열에어모로코', en: 'Royal Air Maroc', country: '모로코', flag: '🇲🇦' }
 };
 
+const ICAO24_COUNTRY_OBJS = ICAO24_RANGES.map(([, , iso, nameKo, nameEn, flag]) => ({ iso, nameKo, nameEn, flag }));
+const icaoCountryMemo = new Map();
+
 /**
  * Resolve nationality from a 6-char ICAO24 hex address (ICAO Annex 10 Table 9-1).
+ * Uses O(log N) binary search with bounded O(1) memoization to minimize mobile startup CPU time.
  */
 export function lookupCountryFromIcao24(icao24) {
   if (!icao24) return null;
-  const num = parseInt(String(icao24).trim(), 16);
+  const key = String(icao24).trim().toLowerCase();
+  if (!key) return null;
+  const cached = icaoCountryMemo.get(key);
+  if (cached !== undefined) return cached;
+
+  const num = parseInt(key, 16);
   if (!Number.isFinite(num)) return null;
-  for (let i = 0; i < ICAO24_RANGES.length; i++) {
-    const [start, end, iso, nameKo, nameEn, flag] = ICAO24_RANGES[i];
-    if (num >= start && num <= end) {
-      return { iso, nameKo, nameEn, flag };
+  let lo = 0;
+  let hi = ICAO24_RANGES.length - 1;
+  let result = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const range = ICAO24_RANGES[mid];
+    if (num < range[0]) {
+      hi = mid - 1;
+    } else if (num > range[1]) {
+      lo = mid + 1;
+    } else {
+      result = ICAO24_COUNTRY_OBJS[mid];
+      break;
     }
   }
-  return null;
+  if (icaoCountryMemo.size >= 20000) {
+    icaoCountryMemo.clear();
+  }
+  icaoCountryMemo.set(key, result);
+  return result;
 }
 
 /**

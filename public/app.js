@@ -11,6 +11,18 @@ const EMERGENCY_SQUAWK_CODES = new Set(['7700', '7600', '7500']);
 const liveClient = new LiveBrowserAdsbClient();
 const urlParams = new URLSearchParams(window.location.search);
 
+function isMobileDevice() {
+  return window.innerWidth <= 820 || Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+}
+
+function runWhenIdle(fn, timeoutMs = 1500) {
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(fn, { timeout: timeoutMs });
+  } else {
+    setTimeout(fn, 120);
+  }
+}
+
 function locCountry(country) {
   if (!country) return getLang() === 'ko' ? '미상' : 'Unknown';
   return getLang() === 'ko' ? (country.nameKo || country.nameEn || '미상') : (country.nameEn || country.nameKo || 'Unknown');
@@ -303,7 +315,7 @@ function formatAge(epochSec) {
   return formatAgeI18n(epochSec);
 }
 
-function hydrateFlight(f) {
+function hydrateFlight(f, prevFlight = null) {
   if (!f || typeof f !== 'object') return f;
   const icao = String(f.icao24 || '').trim().toLowerCase();
   const altFt = typeof f.altitudeFt === 'number' ? f.altitudeFt : 0;
@@ -312,16 +324,26 @@ function hydrateFlight(f) {
   const hdg = typeof f.heading === 'number' ? f.heading : 0;
   const lat = typeof f.lat === 'number' ? f.lat : 0;
   const reg = f.registration || (icao ? icao.toUpperCase() : '---');
-  const c = resolveAircraftCountry(icao, reg, f.originCountry || '');
+  const acType = f.aircraftType || 'ADS-B';
+  const canReusePrev = Boolean(
+    prevFlight &&
+    prevFlight.icao24 === icao &&
+    prevFlight.registration === reg &&
+    prevFlight._resolvedCountry &&
+    (!f.originCountry || f.originCountry === prevFlight.originCountry)
+  );
+  const c = canReusePrev
+    ? prevFlight._resolvedCountry
+    : resolveAircraftCountry(icao, reg, f.originCountry || '');
   const originCountry = f.originCountry || c.nameKo;
   const countryNameEn = f.countryNameEn || c.nameEn;
   const countryFlag = f.countryFlag || c.flag;
   const countryIso = f.countryIso || c.iso;
   const hdgRad = hdg * DEG2RAD;
-  return {
+  const out = {
     ...f,
     icao24: icao || f.icao24,
-    aircraftType: f.aircraftType || 'ADS-B',
+    aircraftType: acType,
     registration: reg,
     squawk: f.squawk || '----',
     onGround: Boolean(f.onGround),
@@ -342,6 +364,10 @@ function hydrateFlight(f) {
     _sinHdg: Math.sin(hdgRad),
     _cosHdg: Math.cos(hdgRad)
   };
+  if (canReusePrev && prevFlight._iconMeta && prevFlight.aircraftType === acType && prevFlight.category === f.category && prevFlight.isMilitary === f.isMilitary) {
+    out._iconMeta = prevFlight._iconMeta;
+  }
+  return out;
 }
 
 function updateFrameFlightInPlace(out, src, nowMs) {
@@ -1601,27 +1627,30 @@ function scheduleOpenSkyUnionSupplement({ immediate = false } = {}) {
           // Optional cross-tab rate-limit timestamp
         }
         if (hydrateOpenSkySupplementMap(res.flights, stamp)) {
-          try {
-            window.sessionStorage?.setItem(OPENSKY_UNION_CACHE_KEY, JSON.stringify({
-              at: stamp,
-              flights: res.flights.slice(0, 12000).map((f) => ({
-                icao24: f.icao24,
-                callsign: f.callsign,
-                lat: f.lat,
-                lon: f.lon,
-                altitudeFt: f.altitudeFt,
-                speedKts: f.speedKts,
-                heading: f.heading,
-                verticalRateFpm: f.verticalRateFpm || 0,
-                squawk: f.squawk,
-                originCountry: f.originCountry,
-                source: 'opensky',
-                lastContact: f.lastContact
-              }))
-            }));
-          } catch {
-            // Session quota optional
-          }
+          const toCache = res.flights.slice(0, isMobileDevice() ? 4500 : 12000);
+          runWhenIdle(() => {
+            try {
+              window.sessionStorage?.setItem(OPENSKY_UNION_CACHE_KEY, JSON.stringify({
+                at: stamp,
+                flights: toCache.map((f) => ({
+                  icao24: f.icao24,
+                  callsign: f.callsign,
+                  lat: f.lat,
+                  lon: f.lon,
+                  altitudeFt: f.altitudeFt,
+                  speedKts: f.speedKts,
+                  heading: f.heading,
+                  verticalRateFpm: f.verticalRateFpm || 0,
+                  squawk: f.squawk,
+                  originCountry: f.originCountry,
+                  source: 'opensky',
+                  lastContact: f.lastContact
+                }))
+              }));
+            } catch {
+              // Session quota optional
+            }
+          }, 2000);
           applySupplementToLive();
         }
       }
@@ -1630,7 +1659,10 @@ function scheduleOpenSkyUnionSupplement({ immediate = false } = {}) {
     }
   };
 
-  setTimeout(() => { runOnce(); }, immediate ? 150 : 1200);
+  const initialDelayMs = isMobileDevice()
+    ? (immediate ? 2600 : 3200)
+    : (immediate ? 150 : 1200);
+  setTimeout(() => { runOnce(); }, initialDelayMs);
   openSkyUnionTimer = setInterval(() => { runOnce(); }, 125_000);
 }
 
@@ -1640,23 +1672,28 @@ function saveClientSnapshot(payload, hydratedFlights = null) {
   const now = Date.now();
   if (now - lastClientSnapshotSaveMs < 15_000) return;
   lastClientSnapshotSaveMs = now;
-  try {
-    const subset = sourceFlights.slice(0, 1500).map((f) => {
-      const compact = {};
-      for (const [k, v] of Object.entries(f)) {
-        if (k[0] === '_') continue;
-        if (v !== null && v !== undefined && v !== false) compact[k] = v;
-      }
-      return compact;
-    });
-    window.localStorage?.setItem(CLIENT_SNAPSHOT_KEY, JSON.stringify({
-      savedAt: now,
-      activeSource: payload.activeSource || 'adsb-global',
-      flights: subset
-    }));
-  } catch {
-    // Ignore storage quota or private-browsing errors
-  }
+  const maxSaved = isMobileDevice() ? 500 : 1500;
+  const activeSource = payload.activeSource || 'adsb-global';
+  const snapshotSlice = sourceFlights.slice(0, maxSaved);
+  runWhenIdle(() => {
+    try {
+      const subset = snapshotSlice.map((f) => {
+        const compact = {};
+        for (const [k, v] of Object.entries(f)) {
+          if (k[0] === '_') continue;
+          if (v !== null && v !== undefined && v !== false) compact[k] = v;
+        }
+        return compact;
+      });
+      window.localStorage?.setItem(CLIENT_SNAPSHOT_KEY, JSON.stringify({
+        savedAt: now,
+        activeSource,
+        flights: subset
+      }));
+    } catch {
+      // Ignore storage quota or private-browsing errors
+    }
+  }, 2000);
 }
 
 function restoreClientSnapshot() {
@@ -1670,7 +1707,7 @@ function restoreClientSnapshot() {
     const ageSec = (Date.now() - parsed.savedAt) / 1000;
     if (ageSec < 0 || ageSec >= 300) return false;
 
-    const rawList = parsed.flights.map(hydrateFlight);
+    const rawList = parsed.flights.map((f) => hydrateFlight(f));
     state.activeSource = parsed.activeSource || 'adsb-global';
     state.rawFlights = rawList;
     state.lastSyncMs = performance.now();
@@ -1689,15 +1726,20 @@ function handleLivePayload(payload) {
 
   if (payload.ok) {
     const nowMs = performance.now();
+    const prevByIcao = new Map();
+    for (let i = 0; i < state.rawFlights.length; i++) {
+      const pf = state.rawFlights[i];
+      if (pf?.icao24) prevByIcao.set(pf.icao24, pf);
+    }
     let incoming;
     if (payload.format === 'compact-v1' && Array.isArray(payload.rows)) {
       incoming = [];
       for (let i = 0; i < payload.rows.length; i++) {
         const decoded = decodeFlightCompactRow(payload.rows[i]);
-        if (decoded) incoming.push(hydrateFlight(decoded));
+        if (decoded) incoming.push(hydrateFlight(decoded, prevByIcao.get(decoded.icao24)));
       }
     } else {
-      incoming = (payload.flights || []).map(hydrateFlight);
+      incoming = (payload.flights || []).map((f) => hydrateFlight(f, f?.icao24 ? prevByIcao.get(String(f.icao24).toLowerCase()) : null));
     }
     incoming = mergeOpenSkySupplement(incoming);
     captureSmoothBlends(incoming, nowMs);
@@ -2520,45 +2562,46 @@ function updateClock() {
 }
 
 function animate(now) {
-  if (document.hidden) {
-    requestAnimationFrame(animate);
-    return;
-  }
-  const srcList = state.flights;
-  const outList = state.frameList;
-  outList.length = 0;
-  const selectedIcao = state.selectedIcao;
-  for (let i = 0; i < srcList.length; i++) {
-    const f = srcList[i];
-    if (!f || !f.icao24) continue;
-    let scratch = f._scratch;
-    if (!scratch) {
-      scratch = state.frameScratch.get(f.icao24);
-      if (!scratch) {
-        scratch = { _srcRef: null };
-        state.frameScratch.set(f.icao24, scratch);
-      }
-      f._scratch = scratch;
-    }
-    updateFrameFlightInPlace(scratch, f, now);
-    let rPos = f._rPos;
-    if (!rPos) {
-      rPos = state.renderedPos.get(f.icao24);
-      if (!rPos) {
-        rPos = { lat: scratch.lat, lon: scratch.lon, heading: scratch.heading, altitudeFt: scratch.altitudeFt };
-        state.renderedPos.set(f.icao24, rPos);
-      }
-      f._rPos = rPos;
-    }
-    rPos.lat = scratch.lat;
-    rPos.lon = scratch.lon;
-    rPos.heading = scratch.heading;
-    rPos.altitudeFt = scratch.altitudeFt;
-    outList.push(f.icao24 === selectedIcao ? applyEnrichmentToFlight(scratch) : scratch);
-  }
-  globe.setFlights(outList);
-  globe.render(now);
   requestAnimationFrame(animate);
+  if (document.hidden) return;
+  try {
+    const srcList = state.flights;
+    const outList = state.frameList;
+    outList.length = 0;
+    const selectedIcao = state.selectedIcao;
+    for (let i = 0; i < srcList.length; i++) {
+      const f = srcList[i];
+      if (!f || !f.icao24) continue;
+      let scratch = f._scratch;
+      if (!scratch) {
+        scratch = state.frameScratch.get(f.icao24);
+        if (!scratch) {
+          scratch = { _srcRef: null };
+          state.frameScratch.set(f.icao24, scratch);
+        }
+        f._scratch = scratch;
+      }
+      updateFrameFlightInPlace(scratch, f, now);
+      let rPos = f._rPos;
+      if (!rPos) {
+        rPos = state.renderedPos.get(f.icao24);
+        if (!rPos) {
+          rPos = { lat: scratch.lat, lon: scratch.lon, heading: scratch.heading, altitudeFt: scratch.altitudeFt };
+          state.renderedPos.set(f.icao24, rPos);
+        }
+        f._rPos = rPos;
+      }
+      rPos.lat = scratch.lat;
+      rPos.lon = scratch.lon;
+      rPos.heading = scratch.heading;
+      rPos.altitudeFt = scratch.altitudeFt;
+      outList.push(f.icao24 === selectedIcao ? applyEnrichmentToFlight(scratch) : scratch);
+    }
+    globe.setFlights(outList);
+    globe.render(now);
+  } catch (err) {
+    console.error('[AeroGlobe render]', err);
+  }
 }
 
 async function init() {
@@ -2573,16 +2616,22 @@ async function init() {
   restoreClientSnapshot();
   tryResolvePendingAirportDeepLink();
 
-  // Register lightweight PWA Service Worker for static assets & world-geo.json caching
+  // Register lightweight PWA Service Worker bypassing HTTP cache so mobile updates roll out immediately
   if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+      .then((reg) => { reg?.update?.().catch(() => {}); })
+      .catch(() => {});
   }
 
   let geoStarted = false;
   const ensureDetailedGeo = () => {
     if (geoStarted) return;
     geoStarted = true;
-    loadDetailedGeo();
+    if (isMobileDevice()) {
+      requestAnimationFrame(() => setTimeout(loadDetailedGeo, 180));
+    } else {
+      loadDetailedGeo();
+    }
   };
   const geoFallbackTimer = setTimeout(ensureDetailedGeo, 900);
 

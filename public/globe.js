@@ -657,7 +657,7 @@ export class Globe3D {
       }
     }
     this.lastFrameTime = performance.now();
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.dpr = Math.min((typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1, 2);
 
     this._bindEvents();
     this.resize();
@@ -762,16 +762,21 @@ export class Globe3D {
   }
 
   resize() {
+    const fallbackRect = typeof window !== 'undefined'
+      ? { width: window.innerWidth, height: window.innerHeight }
+      : { width: 1280, height: 720 };
     const rect = this.canvas.parentElement
       ? this.canvas.parentElement.getBoundingClientRect()
-      : { width: window.innerWidth, height: window.innerHeight };
+      : fallbackRect;
     this.width = Math.max(300, rect.width);
     this.height = Math.max(300, rect.height);
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.dpr = Math.min((typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1, 2);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
-    this.canvas.style.width = `${this.width}px`;
-    this.canvas.style.height = `${this.height}px`;
+    if (this.canvas.style) {
+      this.canvas.style.width = `${this.width}px`;
+      this.canvas.style.height = `${this.height}px`;
+    }
     if (this.baseCanvas) {
       this.baseCanvas.width = this.canvas.width;
       this.baseCanvas.height = this.canvas.height;
@@ -2239,8 +2244,7 @@ export class Globe3D {
       if (isSelected || isHovered) {
         const pulse = (isSelected && !this.reducedMotion) ? (1 + Math.sin(now * 0.006) * 0.14) : 1;
         ctx.save();
-        if (isEstimated) ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = isSelected ? (isEstimated ? '#d8b4fe' : '#fbbf24') : color;
+        ctx.strokeStyle = isSelected ? '#fbbf24' : color;
         ctx.lineWidth = isSelected ? 1.8 : 1.2;
         ctx.beginPath();
         ctx.arc(x, y, (baseSize + 6.5) * pulse, 0, Math.PI * 2);
@@ -2254,8 +2258,8 @@ export class Globe3D {
       const useFastLod = ((count > 5000 && this.zoom < 1.95) || (count > 2200 && this.zoom < 1.55)) && !isSelected && !isHovered && !isEmergency && !isTakeoffClimb;
       const roleScale = (iconMeta.scale || 1.0) * (isTakeoffClimb && !isSelected ? 1.08 : 1.0);
       const s = (isSelected || isEmergency ? baseSize * 1.38 : isHovered ? baseSize * 1.22 : baseSize) * roleScale;
-      const fillColor = isEmergency ? '#fca5a5' : (isSelected ? (isEstimated ? '#e9d5ff' : '#fef08a') : color);
-      const alpha = isSelected || isHovered || isEmergency ? 1 : (isEstimated ? depthAlpha * 0.78 : depthAlpha);
+      const fillColor = isEmergency ? '#fca5a5' : (isSelected ? '#fef08a' : color);
+      const alpha = isSelected || isHovered || isEmergency ? 1 : depthAlpha;
 
       if (unitPaths) {
         const cA = kind === 'balloon' ? 1 : item.cosA;
@@ -2268,7 +2272,7 @@ export class Globe3D {
         if (useFastLod) {
           ctx.fill(kind === 'helicopter' ? unitPaths.fastHeli : (kind === 'prop' ? unitPaths.fastProp : unitPaths.fastJet));
         } else {
-          this._drawAircraftUnitPath(ctx, unitPaths, kind, s, isSelected || isEmergency, isEstimated, fillColor, cosRotor, sinRotor, x, y, cA, sA, dpr);
+          this._drawAircraftUnitPath(ctx, unitPaths, kind, s, isSelected || isEmergency, fillColor, cosRotor, sinRotor, x, y, cA, sA, dpr);
         }
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2279,7 +2283,7 @@ export class Globe3D {
         if (kind !== 'balloon') ctx.rotate(angle);
         ctx.globalAlpha = alpha;
         ctx.fillStyle = fillColor;
-        this._drawAircraftIcon(ctx, kind, s, isSelected || isEmergency, isEstimated, now);
+        this._drawAircraftIcon(ctx, kind, s, isSelected || isEmergency, now);
         ctx.restore();
       }
 
@@ -2327,8 +2331,8 @@ export class Globe3D {
           ctx.fillStyle = isEmergency
             ? '#fecaca'
             : isSelected
-              ? (isEstimated ? '#d8b4fe' : (isLight ? '#b45309' : '#fde047'))
-              : (isEstimated ? '#d8b4fe' : (isLight ? '#0f172a' : '#e2e8f0'));
+              ? (isLight ? '#b45309' : '#fde047')
+              : (isLight ? '#0f172a' : '#e2e8f0');
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
           ctx.fillText(label, chosen.pillX + 4, chosen.pillY + 8.5);
@@ -2338,7 +2342,7 @@ export class Globe3D {
     }
   }
 
-  _drawAircraftUnitPath(ctx, up, kind, s, isSelected, isEstimated, fillColor, cosRotor, sinRotor, x, y, cA, sA, dpr) {
+  _drawAircraftUnitPath(ctx, up, kind, s, isSelected, fillColor, cosRotor, sinRotor, x, y, cA, sA, dpr) {
     if (kind === 'helicopter') {
       ctx.fill(up.helicopter);
       const sd = s * dpr;
@@ -2363,7 +2367,7 @@ export class Globe3D {
     if (kind === 'bizjet') {
       ctx.fill(up.bizjet);
       if (isSelected) {
-        ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+        ctx.strokeStyle = '#92400e';
         ctx.lineWidth = 0.8 / s;
         ctx.stroke(up.bizjet);
       }
@@ -2397,7 +2401,7 @@ export class Globe3D {
     if (kind === 'super_heavy') {
       ctx.fill(up.super_heavy);
       if (isSelected) {
-        ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+        ctx.strokeStyle = '#92400e';
         ctx.lineWidth = 0.8 / s;
         ctx.stroke(up.super_heavy);
       }
@@ -2410,7 +2414,7 @@ export class Globe3D {
         ctx.fill(up.cargoSpine);
       }
       if (isSelected) {
-        ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+        ctx.strokeStyle = '#92400e';
         ctx.lineWidth = 0.8 / s;
         ctx.stroke(up.heavy);
       }
@@ -2418,13 +2422,13 @@ export class Globe3D {
     }
     ctx.fill(up.narrowbody);
     if (isSelected) {
-      ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+      ctx.strokeStyle = '#92400e';
       ctx.lineWidth = 0.8 / s;
       ctx.stroke(up.narrowbody);
     }
   }
 
-  _drawAircraftIcon(ctx, kind, s, isSelected, isEstimated, now) {
+  _drawAircraftIcon(ctx, kind, s, isSelected, now) {
     if (kind === 'helicopter') {
       // Teardrop fuselage + tail boom + horizontal tail fin
       ctx.beginPath();
@@ -2696,7 +2700,7 @@ export class Globe3D {
     }
 
     if (isSelected) {
-      ctx.strokeStyle = isEstimated ? '#7e22ce' : '#92400e';
+      ctx.strokeStyle = '#92400e';
       ctx.lineWidth = 0.8;
       ctx.stroke();
     }

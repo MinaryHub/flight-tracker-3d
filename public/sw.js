@@ -1,7 +1,7 @@
 // Lightweight PWA Service Worker for AeroGlobe 3D.
 // Caches static UI assets & 310 KB world-geo.json for instant repeat loads while keeping all live /api/* feeds network-only.
 
-const CACHE_NAME = 'aeroglobe-static-v13';
+const CACHE_NAME = 'aeroglobe-static-v14';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -20,18 +20,29 @@ const STATIC_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(STATIC_ASSETS))
+      .then((cache) => Promise.all(
+        STATIC_ASSETS.map((asset) => cache.add(new Request(asset, { cache: 'reload' })))
+      ))
       .then(() => self.skipWaiting())
-      .catch(() => {})
+      .catch(() => self.skipWaiting())
   );
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    const hadBrokenCache = keys.includes('aeroglobe-static-v12') || keys.includes('aeroglobe-static-v13');
+    await Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)));
+    await self.clients.claim();
+    if (hadBrokenCache) {
+      const clients = await self.clients.matchAll({ type: 'window' });
+      for (const client of clients) {
+        if (typeof client.navigate === 'function') {
+          client.navigate(client.url).catch(() => {});
+        }
+      }
+    }
+  })());
 });
 
 self.addEventListener('fetch', (event) => {
@@ -58,17 +69,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for HTML/JS/CSS so updates roll out cleanly without blocking startup
+  // Network-first for HTML/JS/CSS so bug fixes take effect immediately on mobile & desktop, with offline cache fallback
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req).then((res) => {
-        if (res && res.ok) {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || networkFetch;
-    })
+    fetch(req).then((res) => {
+      if (res && res.ok) {
+        const clone = res.clone();
+        caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+      }
+      return res;
+    }).catch(() => caches.match(req))
   );
 });

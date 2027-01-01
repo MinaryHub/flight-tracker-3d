@@ -33,6 +33,7 @@ import {
 } from '../src/server.js';
 import { normalizeVercelRequestUrl, getVercelWaitUntil } from '../api/index.js';
 import {
+  Globe3D,
   buildAircraftOccupancyGrid,
   countAircraftInBox,
   getPlaceZoomPolicy,
@@ -2148,7 +2149,7 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v13/);
+  assert.match(swJs, /aeroglobe-static-v14/);
 });
 
 test('46. OCEANIC_CORRIDOR_HUBS interleaving and 25-min Satcom ADS-C/HFDL pure-live retention preserve exact transponder coordinates', async () => {
@@ -3383,6 +3384,130 @@ test('61. Turnkey whole-world feeder push ingestion (POST /api/cron/harvest?pair
     globalThis.fetch = origFetch;
   }
 });
+
+test('62. Globe3D.render() executes full multi-aircraft dense frame across all icon kinds, selected/hovered/emergency states with zero isEstimated ReferenceError', async () => {
+  const fs = await import('node:fs');
+  const globeSrc = fs.readFileSync(new URL('../public/globe.js', import.meta.url), 'utf8');
+  const appSrc = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+
+  assert.equal(/\bisEstimated\b/.test(globeSrc), false, 'public/globe.js must contain zero undeclared isEstimated references');
+  const animMatch = appSrc.match(/function animate\(now\)\s*\{([\s\S]*?)\n\}\n\nasync function init/);
+  assert.ok(animMatch, 'Expected animate(now) function in public/app.js');
+  const animBody = animMatch[1];
+  const rafIdx = animBody.indexOf('requestAnimationFrame(animate)');
+  const renderIdx = animBody.indexOf('globe.render(now)');
+  assert.ok(rafIdx >= 0 && renderIdx > rafIdx, 'requestAnimationFrame(animate) must be scheduled before globe.render(now)');
+  assert.match(animBody, /try\s*\{[\s\S]*globe\.render\(now\)[\s\S]*\}\s*catch\s*\(/, 'animate() must catch render exceptions so loop never dies');
+
+  // Construct minimal Canvas 2D mock to exercise full Globe3D.render() path including dense >700 flights & all icon kinds
+  const makeGrad = () => ({ addColorStop() {} });
+  const mockCtx = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    globalAlpha: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    save() {},
+    restore() {},
+    scale() {},
+    translate() {},
+    rotate() {},
+    setTransform() {},
+    clearRect() {},
+    fillRect() {},
+    drawImage() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    roundRect() {},
+    rect() {},
+    clip() {},
+    fill() {},
+    stroke() {},
+    setLineDash() {},
+    createRadialGradient: makeGrad,
+    createLinearGradient: makeGrad,
+    measureText: (txt) => ({ width: String(txt || '').length * 6 }),
+    fillText() {},
+    strokeText() {}
+  };
+  const mockCanvas = {
+    width: 390,
+    height: 844,
+    style: {},
+    parentElement: { getBoundingClientRect: () => ({ width: 390, height: 844 }) },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }),
+    getContext: () => mockCtx,
+    addEventListener() {},
+    setPointerCapture() {},
+    releasePointerCapture() {}
+  };
+
+  const globe = new Globe3D(mockCanvas, {
+    initialLat: 37.5,
+    initialLon: 127.0,
+    initialZoom: 3.5,
+    autoRotate: false,
+    dayNight: true,
+    showTrails: true,
+    showAirports: true,
+    showPlaces: true
+  });
+  globe.setAirports(STATIC_AIRPORTS);
+
+  // Build 750 flights covering every aircraft icon kind + selected + hovered + emergency squawk 7700 + takeoff climb
+  const sampleTypes = [
+    { aircraftType: 'A320', category: 'A3' },
+    { aircraftType: 'B77W', category: 'A5' },
+    { aircraftType: 'A388', category: 'A5' },
+    { aircraftType: 'B744', callsign: 'FDX101', category: 'A5' },
+    { aircraftType: 'C172', category: 'A1' },
+    { aircraftType: 'EC35', category: 'A7' },
+    { aircraftType: 'GLF6', category: 'A2' },
+    { aircraftType: 'F16', isMilitary: true },
+    { aircraftType: 'C17', isMilitary: true },
+    { aircraftType: 'MQ9', category: 'B6' },
+    { aircraftType: 'BALL', category: 'B2' }
+  ];
+
+  const flights = [];
+  for (let i = 0; i < 750; i++) {
+    const spec = sampleTypes[i % sampleTypes.length];
+    const hex = (0x710000 + i).toString(16);
+    flights.push({
+      icao24: hex,
+      callsign: spec.callsign || `KAL${100 + i}`,
+      lat: 33.0 + (i % 45) * 0.22,
+      lon: 122.0 + Math.floor(i / 45) * 0.65,
+      altitudeFt: i === 2 ? 900 : (18000 + (i % 5) * 5000),
+      speedKts: i === 2 ? 145 : 460,
+      heading: (i * 23) % 360,
+      verticalRateFpm: i === 2 ? 1200 : 0,
+      squawk: i === 3 ? '7700' : '1234',
+      onGround: false,
+      aircraftType: spec.aircraftType,
+      category: spec.category || null,
+      isMilitary: Boolean(spec.isMilitary)
+    });
+  }
+
+  globe.setFlights(flights);
+  globe.selectedIcao = flights[0].icao24;
+  globe.hoveredIcao = flights[1].icao24;
+
+  // Render two frames (including Path2D-absent fallback & dense >700 branch) without throwing
+  globe.render(1000);
+  globe.render(1016);
+  assert.ok(globe.screenFlights.length > 0, 'Expected visible projected flights rendered on mobile viewport');
+});
+
 
 
 
