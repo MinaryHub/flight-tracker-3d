@@ -92,6 +92,9 @@ const state = {
   watchlist: new Set(),
   openSkySupplement: new Map(),
   openSkySupplementSyncedAt: 0,
+  coverageCardOpen: false,
+  oceanicHintDismissed: false,
+  oceanicPresetActive: false,
   frameScratch: new Map(),
   frameList: []
 };
@@ -181,6 +184,12 @@ const shareBtn = document.getElementById('share-flight-btn');
 const refreshBtn = document.getElementById('refresh-live-btn');
 const langToggleBtn = document.getElementById('lang-toggle-btn');
 const themeToggleBtn = document.getElementById('theme-toggle-btn');
+const coverageInfoBtn = document.getElementById('coverage-info-btn');
+const coverageLimitCardEl = document.getElementById('coverage-limit-card');
+const closeCoverageBtn = document.getElementById('close-coverage-btn');
+const oceanicLimitHintEl = document.getElementById('oceanic-limit-hint');
+const oceanicHintMoreBtn = document.getElementById('oceanic-hint-more-btn');
+const closeOceanicHintBtn = document.getElementById('close-oceanic-hint-btn');
 
 let cameraFetchTimer = null;
 let payloadTickCount = 0;
@@ -218,6 +227,60 @@ function hasLocalCoverageInState(lat, lon) {
   return false;
 }
 
+function countLiveFlightsNearCamera(lat, lon, radiusKm = 500, limit = 3) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Array.isArray(state.rawFlights)) return 0;
+  const normLon = ((((lon + 180) % 360) + 360) % 360) - 180;
+  let count = 0;
+  for (let i = 0; i < state.rawFlights.length; i++) {
+    const f = state.rawFlights[i];
+    if (!f || !Number.isFinite(f.lat) || !Number.isFinite(f.lon)) continue;
+    if (Math.abs(f.lat - lat) > 4.7) continue;
+    if (haversineKm(lat, normLon, f.lat, f.lon) <= radiusKm) {
+      if (++count >= limit) return count;
+    }
+  }
+  return count;
+}
+
+function updateOceanicCoverageHint() {
+  if (!oceanicLimitHintEl) return;
+  const feedLoaded =
+    (state.provider === 'opensky' && state.rawFlights.length >= 50) ||
+    (state.provider === 'adsbfi' && state.lastUpdatedAt !== null);
+  if (!feedLoaded) {
+    oceanicLimitHintEl.classList.add('hidden');
+    return;
+  }
+  if (globe.targetZoom < 1.15 && !state.oceanicPresetActive) {
+    oceanicLimitHintEl.classList.add('hidden');
+    return;
+  }
+  const nearby = countLiveFlightsNearCamera(globe.targetLat, globe.targetLon, 500, 3);
+  const inRadarBlindOrOceanicZone = state.oceanicPresetActive || nearby < 3;
+  if (!inRadarBlindOrOceanicZone) {
+    state.oceanicHintDismissed = false;
+    oceanicLimitHintEl.classList.add('hidden');
+    return;
+  }
+  if (state.coverageCardOpen || state.oceanicHintDismissed) {
+    oceanicLimitHintEl.classList.add('hidden');
+    return;
+  }
+  oceanicLimitHintEl.classList.remove('hidden');
+}
+
+function setCoverageCardOpen(open) {
+  state.coverageCardOpen = Boolean(open);
+  if (coverageLimitCardEl) {
+    coverageLimitCardEl.classList.toggle('hidden', !state.coverageCardOpen);
+  }
+  if (coverageInfoBtn) {
+    coverageInfoBtn.classList.toggle('active', state.coverageCardOpen);
+    coverageInfoBtn.setAttribute('aria-expanded', state.coverageCardOpen ? 'true' : 'false');
+  }
+  updateOceanicCoverageHint();
+}
+
 const globe = new Globe3D(canvas, {
   initialLat: initLat,
   initialLon: initLon,
@@ -229,6 +292,10 @@ const globe = new Globe3D(canvas, {
   isLight: state.isLight,
   lang: getLang(),
   onCameraSettled: () => {
+    if (state.oceanicPresetActive && countLiveFlightsNearCamera(globe.targetLat, globe.targetLon, 500, 3) >= 3) {
+      state.oceanicPresetActive = false;
+    }
+    updateOceanicCoverageHint();
     if (!state.backendAvailable) return;
     if (Date.now() < state.rateLimitUntilMs) return;
     clearTimeout(cameraFetchTimer);
@@ -1764,6 +1831,7 @@ function handleLivePayload(payload) {
       liveNoticeEl.classList.add('hidden');
     }
     applySearchFilter();
+    updateOceanicCoverageHint();
 
     // Auto-select flight from shared deep-link (?flight=KAL081 or ?flight=71be20)
     if (state.pendingDeepLinkFlight) {
@@ -2304,7 +2372,14 @@ function bindUI() {
       globe.setFollowSelected(false);
       const targetLat = Number(btn.dataset.lat);
       const targetLon = Number(btn.dataset.lon);
+      const i18nKey = btn.getAttribute('data-i18n') || '';
+      const isOceanicPreset = i18nKey === 'presetAtlantic' || i18nKey === 'presetPacific';
+      state.oceanicPresetActive = isOceanicPreset;
+      if (isOceanicPreset) {
+        state.oceanicHintDismissed = false;
+      }
       globe.flyTo(targetLat, targetLon, Number(btn.dataset.zoom));
+      updateOceanicCoverageHint();
       if (state.backendAvailable) {
         const sp = state.lastScanProgress;
         const scanComplete = Boolean(sp && sp.completed >= sp.total);
@@ -2316,6 +2391,35 @@ function bindUI() {
       }
     });
   });
+
+  if (coverageInfoBtn) {
+    coverageInfoBtn.addEventListener('click', () => {
+      setCoverageCardOpen(!state.coverageCardOpen);
+    });
+  }
+  if (closeCoverageBtn) {
+    closeCoverageBtn.addEventListener('click', () => {
+      setCoverageCardOpen(false);
+      if (coverageInfoBtn && typeof coverageInfoBtn.focus === 'function') {
+        try {
+          coverageInfoBtn.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors
+        }
+      }
+    });
+  }
+  if (oceanicHintMoreBtn) {
+    oceanicHintMoreBtn.addEventListener('click', () => {
+      setCoverageCardOpen(true);
+    });
+  }
+  if (closeOceanicHintBtn) {
+    closeOceanicHintBtn.addEventListener('click', () => {
+      state.oceanicHintDismissed = true;
+      updateOceanicCoverageHint();
+    });
+  }
 
   const bindToggle = (id, optKey) => {
     const el = document.getElementById(id);
@@ -2446,6 +2550,9 @@ function bindUI() {
     if (e.key === 'Escape') {
       if (isTyping && e.target === searchInputEl) {
         searchInputEl.blur();
+      }
+      if (state.coverageCardOpen) {
+        setCoverageCardOpen(false);
       }
       dismissActivePanel(true);
       return;

@@ -2149,7 +2149,7 @@ test('45. Airport share deep-links, two-way breadcrumbs, and prefers-reduced-mot
   assert.match(appJs, /pendingDeepLinkAirport/);
   assert.match(appJs, /shareParams\.set\('airport'/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-  assert.match(swJs, /aeroglobe-static-v14/);
+  assert.match(swJs, /aeroglobe-static-v15/);
 });
 
 test('46. OCEANIC_CORRIDOR_HUBS interleaving and 25-min Satcom ADS-C/HFDL pure-live retention preserve exact transponder coordinates', async () => {
@@ -3508,8 +3508,59 @@ test('62. Globe3D.render() executes full multi-aircraft dense frame across all i
   assert.ok(globe.screenFlights.length > 0, 'Expected visible projected flights rendered on mobile viewport');
 });
 
+test('63. Free radar & oceanic coverage limitation badge, detail card, contextual oceanic hint, and EN/KO i18n are wired cleanly', async () => {
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+  const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 
+  // 1) Markup & inline SVG icons inside header#hud-top
+  assert.match(html, /id="coverage-info-btn"/);
+  assert.match(html, /aria-controls="coverage-limit-card"/);
+  assert.match(html, /class="coverage-info-icon"/);
+  assert.match(html, /id="coverage-limit-card"/);
+  assert.match(html, /id="close-coverage-btn"/);
+  assert.match(html, /id="oceanic-limit-hint"/);
+  assert.match(html, /id="oceanic-hint-more-btn"/);
+  assert.match(html, /id="close-oceanic-hint-btn"/);
 
+  // 2) EN & KO bilingual translations exist, are non-empty, and cover ground horizon, satellite fees, and zero estimation
+  const coverageKeys = [
+    'coverageBtn',
+    'coverageBtnTitle',
+    'coverageBtnAria',
+    'coverageCardTitle',
+    'coverageTagVhf',
+    'coveragePointVhf',
+    'coverageTagSat',
+    'coveragePointSat',
+    'coverageTagPure',
+    'coveragePointPure',
+    'oceanicHintText',
+    'oceanicHintMore'
+  ];
+  for (const key of coverageKeys) {
+    assert.ok(typeof I18N_DICTIONARY.en[key] === 'string' && I18N_DICTIONARY.en[key].trim().length > 0, `Missing EN key: ${key}`);
+    assert.ok(typeof I18N_DICTIONARY.ko[key] === 'string' && I18N_DICTIONARY.ko[key].trim().length > 0, `Missing KO key: ${key}`);
+  }
+  assert.match(t('coveragePointVhf', null, 'en'), /250 NM|450 km/i);
+  assert.match(t('coveragePointSat', null, 'en'), /ADS-C|HFDL/i);
+  assert.match(t('coveragePointPure', null, 'en'), /Zero Position Estimation|dead-reckoning/i);
+  assert.match(t('coveragePointVhf', null, 'ko'), /450 km|250 NM/);
+  assert.match(t('coveragePointSat', null, 'ko'), /ADS-C|HFDL/);
+  assert.match(t('coveragePointPure', null, 'ko'), /위치 추정/);
 
+  // 3) Dark, light, and mobile responsive CSS rules are present
+  assert.match(css, /\.coverage-info-btn\s*\{/);
+  assert.match(css, /\.coverage-limit-card\s*\{/);
+  assert.match(css, /\.oceanic-limit-hint\s*\{/);
+  assert.match(css, /body\.light-theme\s+\.coverage-limit-card\s*\{/);
+  assert.match(css, /body\.light-theme\s+\.oceanic-limit-hint\s*\{/);
+  assert.match(css, /@media\s*\(max-width:\s*780px\)[\s\S]*\.coverage-limit-card\s*\{/);
 
-
+  // 4) Interactive toggle & context-aware oceanic detection are wired in app.js
+  assert.match(appJs, /function setCoverageCardOpen\(/);
+  assert.match(appJs, /function updateOceanicCoverageHint\(/);
+  assert.match(appJs, /function countLiveFlightsNearCamera\(/);
+  assert.match(appJs, /presetAtlantic.*presetPacific|presetPacific.*presetAtlantic/);
+});

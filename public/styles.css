@@ -182,6 +182,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -190,6 +191,21 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+#source-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-right-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .status-dot {
@@ -197,6 +213,7 @@ body {
   height: 7px;
   border-radius: 50%;
   background: var(--accent-emerald);
+  flex-shrink: 0;
 }
 
 .status-dot.sim {
@@ -207,10 +224,197 @@ body {
   background: var(--accent-amber);
 }
 
+.metric-inline {
+  white-space: nowrap;
+}
+
 .metric-inline strong {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+}
+
+.coverage-info-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(14, 38, 66, 0.72);
+  color: var(--accent-sky);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 3px 7px;
+  border-radius: 99px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.coverage-info-btn:hover,
+.coverage-info-btn:focus-visible {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
+  outline: none;
+}
+
+.coverage-info-btn.active {
+  background: rgba(56, 189, 248, 0.26);
+  border-color: rgba(56, 189, 248, 0.8);
+  color: #e0f2fe;
+}
+
+.coverage-info-icon {
+  width: 12px;
+  height: 12px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.coverage-limit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  background: rgba(6, 18, 34, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  max-height: min(52vh, 340px);
+  overflow-y: auto;
+}
+
+.coverage-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.coverage-card-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.coverage-radar-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--accent-sky);
+  flex-shrink: 0;
+}
+
+.coverage-close-btn,
+.oceanic-hint-close-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.coverage-close-btn:hover,
+.oceanic-hint-close-btn:hover {
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.coverage-limit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.coverage-limit-list li {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.coverage-limit-list li:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.coverage-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--accent-sky);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.oceanic-limit-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: rgba(14, 38, 66, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  font-size: 11px;
+  line-height: 1.42;
+  color: #bae6fd;
+}
+
+.oceanic-hint-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--accent-sky);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.oceanic-hint-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.oceanic-hint-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.oceanic-hint-more-btn {
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.oceanic-hint-more-btn:hover {
+  background: rgba(56, 189, 248, 0.3);
+  border-color: rgba(56, 189, 248, 0.75);
 }
 
 .search-box {
@@ -1071,13 +1275,33 @@ body {
 
   .status-strip {
     font-size: 11.5px;
+    gap: 6px;
   }
 
   #source-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 62vw;
+    max-width: 44vw;
+  }
+
+  .coverage-info-btn {
+    padding: 3px 6px;
+    font-size: 10px;
+  }
+
+  .coverage-limit-card {
+    padding: 9px 10px;
+    max-height: min(46vh, 300px);
+  }
+
+  .coverage-limit-list,
+  .oceanic-limit-hint {
+    font-size: 11px;
+  }
+
+  .oceanic-limit-hint {
+    padding: 6px 8px;
   }
 
   /* Search box collapses on mobile unless toggled open */
@@ -1781,6 +2005,47 @@ body.light-theme .back-context-btn,
 body.light-theme .mobile-cat-chips .legend-filter-btn {
   background: rgba(241, 245, 249, 0.92);
   color: var(--text-primary);
+}
+
+body.light-theme .coverage-info-btn {
+  background: rgba(224, 242, 254, 0.85);
+  border-color: rgba(2, 132, 199, 0.35);
+  color: #0369a1;
+}
+
+body.light-theme .coverage-info-btn:hover,
+body.light-theme .coverage-info-btn:focus-visible,
+body.light-theme .coverage-info-btn.active {
+  background: rgba(186, 230, 253, 0.92);
+  border-color: rgba(2, 132, 199, 0.65);
+  color: #0c4a6e;
+}
+
+body.light-theme .coverage-limit-card {
+  background: rgba(248, 250, 252, 0.96);
+  border-color: rgba(2, 132, 199, 0.32);
+}
+
+body.light-theme .coverage-tag {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.32);
+  color: #0369a1;
+}
+
+body.light-theme .oceanic-limit-hint {
+  background: rgba(224, 242, 254, 0.88);
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0c4a6e;
+}
+
+body.light-theme .oceanic-hint-more-btn {
+  background: rgba(2, 132, 199, 0.14);
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+body.light-theme .oceanic-hint-more-btn:hover {
+  background: rgba(2, 132, 199, 0.24);
 }
 
 /* Reduced Motion Accessibility */

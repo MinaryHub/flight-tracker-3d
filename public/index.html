@@ -70,9 +70,29 @@
           <span class="status-dot" id="status-dot"></span>
           <span id="source-label" data-i18n="connectingLive">Connecting to live ADS-B...</span>
         </span>
-        <span class="metric-inline">
-          <span data-i18n="livePrefix">Live</span> <strong id="flight-count">0</strong><span data-i18n="liveUnit"></span>
-        </span>
+        <div class="status-right-group">
+          <span class="metric-inline">
+            <span data-i18n="livePrefix">Live</span> <strong id="flight-count">0</strong><span data-i18n="liveUnit"></span>
+          </span>
+          <button
+            type="button"
+            class="coverage-info-btn"
+            id="coverage-info-btn"
+            aria-expanded="false"
+            aria-controls="coverage-limit-card"
+            data-i18n-title="coverageBtnTitle"
+            data-i18n-aria-label="coverageBtnAria"
+            title="Why mid-ocean &amp; radar-edge flights are limited on free feeds"
+            aria-label="Free ADS-B radar and oceanic coverage limitations"
+          >
+            <svg class="coverage-info-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.25" />
+              <line x1="8" y1="7.2" x2="8" y2="11.2" />
+              <circle cx="8" cy="4.7" r="0.55" fill="currentColor" stroke="none" />
+            </svg>
+            <span data-i18n="coverageBtn">Coverage</span>
+          </button>
+        </div>
       </div>
 
       <div class="search-box" id="search-box">
@@ -86,6 +106,49 @@
           aria-label="Search live aircraft"
         />
         <button type="button" class="list-toggle-btn" id="toggle-list-btn" data-i18n="listToggleBtn" data-i18n-title="listToggleTitle" title="Open live flight list">List</button>
+      </div>
+
+      <section class="coverage-limit-card hidden" id="coverage-limit-card" role="region" aria-labelledby="coverage-card-title">
+        <div class="coverage-card-header">
+          <span class="coverage-card-heading">
+            <svg class="coverage-radar-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.25" />
+              <path d="M8 8 L12.2 3.8" />
+              <path d="M5.1 10.9 A4.1 4.1 0 0 1 5.1 5.1" />
+              <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none" />
+            </svg>
+            <strong id="coverage-card-title" data-i18n="coverageCardTitle">Free Radar &amp; Oceanic Coverage Limits</strong>
+          </span>
+          <button type="button" class="coverage-close-btn" id="close-coverage-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">✕</button>
+        </div>
+        <ul class="coverage-limit-list">
+          <li>
+            <span class="coverage-tag" data-i18n="coverageTagVhf">~250 NM VHF</span>
+            <span data-i18n="coveragePointVhf">Ground &amp; Coastal ADS-B (~250 NM / 450 km): 1090 MHz signals travel line-of-sight, so ground antennas cannot reach mid-ocean or remote airspace beyond Earth’s horizon.</span>
+          </li>
+          <li>
+            <span class="coverage-tag" data-i18n="coverageTagSat">Free SAT / HFDL</span>
+            <span data-i18n="coveragePointSat">Paid vs Free Satellite Feeds: Global space-based ADS-B constellations (Aireon, Spire) are commercial paid APIs. Over oceans, only aircraft downlinking via free community ADS-C, shortwave HFDL, or SATCOM feeds appear.</span>
+          </li>
+          <li>
+            <span class="coverage-tag" data-i18n="coverageTagPure">100% Live Only</span>
+            <span data-i18n="coveragePointPure">Zero Position Estimation: Route dead-reckoning is disabled. Aircraft entering free-feed blind spots disappear until a genuine live signal is received again.</span>
+          </li>
+        </ul>
+      </section>
+
+      <div class="oceanic-limit-hint hidden" id="oceanic-limit-hint" role="status" aria-live="polite">
+        <svg class="oceanic-hint-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 8a5.5 5.5 0 0 1 11 0" />
+          <path d="M5 8a3 3 0 0 1 6 0" />
+          <circle cx="8" cy="10.5" r="1.2" fill="currentColor" stroke="none" />
+          <path d="M3 13.2 Q5.5 11.8 8 13.2 T13 13.2" />
+        </svg>
+        <span class="oceanic-hint-text" data-i18n="oceanicHintText">Outside ~250 NM ground ADS-B range: only aircraft with free ADS-C / HFDL satellite downlinks appear (no estimated positions).</span>
+        <div class="oceanic-hint-actions">
+          <button type="button" class="oceanic-hint-more-btn" id="oceanic-hint-more-btn" data-i18n="oceanicHintMore">Why?</button>
+          <button type="button" class="oceanic-hint-close-btn" id="close-oceanic-hint-btn" data-i18n-aria-label="closePanelAria" aria-label="Close">✕</button>
+        </div>
       </div>
 
       <p class="fallback-notice hidden" id="live-notice"></p>
